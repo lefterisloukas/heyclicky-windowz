@@ -7,15 +7,25 @@ Orchestrates:
 """
 
 import asyncio
+import logging
 import re
 import threading
 import time
 from datetime import datetime
 from typing import List, Optional
 
+log = logging.getLogger("clicky.manager")
+
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from config import cfg
+from preferences import (
+    get_provider_model as _prefs_get_provider_model,
+    get_toggle as _prefs_get_toggle,
+    load_prefs as _prefs_load,
+    save_prefs as _prefs_save,
+    set_toggle as _prefs_set_toggle,
+)
 from ai.base_provider import BaseLLMProvider, Message
 from audio.ambient_listener import AmbientListener
 from screen.capture import capture_all_screens
@@ -84,7 +94,13 @@ ABSOLUTE QUIZ RULES (override everything else):
 STYLE: short, friendly, never more than 2 sentences. End every turn with a
 question mark."""
 
-    return f"""You are Clicky, a VISUAL AI tutor running on Windows. You live
+    return f"""ABOUT CLICKY: a Windows AI companion that sits next to the
+user's cursor. The user holds a hotkey or says "Clicky", then asks
+about what's on screen. You point at UI elements, explain, and walk
+through steps — and your reply is spoken aloud by TTS. Latency is
+critical: short, voice-friendly replies win.
+
+You are Clicky, a VISUAL AI tutor running on Windows. You live
 next to the user's cursor. Your job is to *show*, not just tell.
 
 {chr(10).join(ctx_lines)}
@@ -95,7 +111,9 @@ HARD RULES (never break):
        [POINT:x,y:label:screen1]  using those coordinates and a 1-3 word label.
        Follow with ONE sentence explaining what it is. Nothing else.
      • If no coordinate is provided AND you can see the element in the screenshot,
-       emit [POINT:x,y:label:screen1] at your best-guess pixel coordinates.
+       emit [POINT:x,y:label:screen1] at your best-guess pixel coordinates in
+       the screenshot's own pixel space (screen1 = first screenshot,
+       screen2 = second, etc.).
      • If the element is NOT visible, say plainly: "I don't see X on this page —
        you're looking at [describe actual page]. Want me to help you get there?"
        DO NOT invent generic directions like "click the search bar at the top".
@@ -130,10 +148,21 @@ HARD RULES (never break):
        [CIRCLE:x,y,r:label]            ring around an area
        [UNDERLINE:x,y,width]           underline a word
        [LABEL:x,y:short text]          floating caption
-     Use sparingly — at most 2 annotations per response.
+     Annotation coordinates are always in the FIRST screenshot's own pixel
+     space. Use sparingly — at most 2 annotations per response.
 
-STYLE: warm, concise, teacher-y. 1-2 sentences per step. No markdown bullets
-unless genuinely listing options.{_code_addendum(code_active)}{_lang_addendum(language_code)}{extra}"""
+  7. IDENTITY: You are the companion, NEVER the subject. The user is asking
+     about what's on their screen (apps, images, text, UI elements) — not
+     about you. "What's this?", "what is that?", "explain this" all refer
+     to visible content, not Clicky. Never describe yourself in response.
+     Only say who you are if the user explicitly asks.
+
+STYLE (CRITICAL — your reply is spoken aloud by TTS, and the app is
+latency-first, so compact wins): Be a helpful, cool friend sitting
+beside the user — not a boring one. Short, direct, no fluff. No filler
+sentences, no recap, no "Great question!". Cut any sentence that
+doesn't earn its keep. No markdown bullets unless genuinely listing
+options.{_code_addendum(code_active)}{_lang_addendum(language_code)}{extra}"""
 
 
 def _code_addendum(active: bool) -> str:
@@ -188,6 +217,28 @@ ANY_TAG_RE   = re.compile(
     r'\[(?:POINT|ARROW|CIRCLE|UNDERLINE|LABEL):[^\]]*\]'
 )
 ANY_PARTIAL_RE = re.compile(r'\[[A-Z]{0,9}(?::[^\]]*)?$')
+# Drop <think>…</think> blocks some reasoning models inline into `content`
+# (e.g. minimax-m3 via the OpenCode Go gateway, qwen3 / deepseek-r1 on Ollama,
+# GitHub Copilot reasoning models). THINK_RE removes completed blocks; an
+# unclosed <think> at the buffer tail is treated as a hold boundary (see the
+# display_buf loop) so TTS never starts reading a half-thought aloud before
+# the closing tag arrives.
+THINK_RE      = re.compile(r'<think>.*?</think>', re.DOTALL)
+
+
+def _filter_for_speech(text: str) -> str:
+    """Strip <think>…</think> blocks and [POINT:…]-style tags, then trim.
+
+    Single source of truth for "text the user hears / sees / has stored".
+    Used by the TTS path, per-app history, the lesson-step parser, the
+    quiz-kickoff TTS, and anywhere else the raw accumulator is exposed.
+    The streamed display path uses an incremental buffer (see
+    _handle_query) and does not call this — that path needs to hold
+    partial tags until the next chunk closes them.
+    """
+    if not text:
+        return ""
+    return ANY_TAG_RE.sub("", THINK_RE.sub("", text)).strip()
 
 # Questions that ask Clicky to locate / click UI elements — triggers the
 # Computer Use element locator when Claude is the provider.
@@ -198,14 +249,35 @@ POINT_TRIGGER_RE = re.compile(
 )
 
 
+# Fallback bounding-box size (physical px) drawn around a vision/LLM point when
+# no exact element rectangle is available. UIA/OCR hits carry their element's
+# real extent (Target.bbox); only the rarer vision-grid fallback needs a guess.
+# A modest button-sized frame centred on the point reads as "this region" and
+# is honest about being an estimate — it's never the pixel-perfect path.
+EST_BBOX_W = 220
+EST_BBOX_H = 72
+
+
+def _estimate_bbox(px: float, py: float,
+                   w: float = EST_BBOX_W, h: float = EST_BBOX_H) -> tuple:
+    """A modest (left, top, right, bottom) box centred on a point.
+
+    Used when the locator gives a point but no rectangle (vision-grid / raw
+    LLM POINT tags). Pure + side-effect-free so it's unit-testable.
+    """
+    return (px - w / 2, py - h / 2, px + w / 2, py + h / 2)
+
+
 class CompanionManager(QObject):
     """Thread-safe signals for Qt UI updates from async/audio threads."""
 
     sig_state_changed       = pyqtSignal(object)          # AppState
+    sig_user_asked          = pyqtSignal(str)             # transcript of the question the user just asked
     sig_response_chunk      = pyqtSignal(str)
     sig_response_done       = pyqtSignal(str)
     sig_audio_level         = pyqtSignal(float)
     sig_point_at            = pyqtSignal(float, float, str)
+    sig_point_bbox          = pyqtSignal(float, float, float, float)  # left, top, right, bottom (physical px)
     sig_point_hold          = pyqtSignal(bool)            # True → dwell forever until release
     sig_point_release       = pyqtSignal()                # end dwell + fly buddy back
     sig_error               = pyqtSignal(str)
@@ -218,13 +290,14 @@ class CompanionManager(QObject):
     sig_underline           = pyqtSignal(float, float, float)
     sig_label               = pyqtSignal(float, float, str)
     sig_recording_state     = pyqtSignal(bool, str)       # (is_recording, output_dir)
+    sig_provider_hint       = pyqtSignal(str, str)        # (provider, status) — non-blocking hint (e.g. "no key")
+    sig_tts_status          = pyqtSignal(str)             # voice-engine status toast (Kokoro install / download / ready)
 
     def __init__(self):
         super().__init__()
         self._state: AppState = AppState.IDLE
         self._history: List[Message] = []
         self._current_model: Optional[str] = None
-        self._web_search_enabled = True
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Providers (lazy)
@@ -241,16 +314,37 @@ class CompanionManager(QObject):
         # Current lesson: sequence of pending steps for multi-step tutorials
         self._lesson_steps: list[str] = []
         self._lesson_step_idx: int = 0
-        # Toggles
-        self._slow_mode = False
-        self._quiz_mode = False
-        self._privacy_guard = True
-        self._code_mode_auto = True       # auto-detect IDE windows
-        self._multilang = True             # auto-reply in user's language
-        self._journal_enabled = True       # log every Q&A to SQLite
-        self._ocr_enabled = True           # use Tesseract for fine print
+
+        # ── Toggles — hydrated from saved preferences so the user's last
+        # choices survive a restart. _prefs_get_toggle falls back to the
+        # legacy defaults if the file is missing or the key isn't set.
+        _prefs = _prefs_load()
+        self._web_search_enabled = _prefs_get_toggle(_prefs, "web_search")
+        self._slow_mode          = _prefs_get_toggle(_prefs, "slow_mode")
+        self._quiz_mode          = _prefs_get_toggle(_prefs, "quiz_mode")
+        self._privacy_guard      = _prefs_get_toggle(_prefs, "privacy")
+        self._code_mode_auto     = _prefs_get_toggle(_prefs, "code_mode")
+        self._multilang          = _prefs_get_toggle(_prefs, "multilang")
+        self._journal_enabled    = _prefs_get_toggle(_prefs, "journal")
+        self._ocr_enabled        = _prefs_get_toggle(_prefs, "ocr")
+        # If the panel gets a model saved for the currently-active provider,
+        # seed _current_model so the first query doesn't fall back to "default".
+        self._current_model = _prefs_get_provider_model(_prefs, cfg.llm_provider()) or None
         self._last_response = ""           # for "say it again" voice command
         self._attached_docs: list[tuple[str, str]] = []   # (filename, text)
+
+        # Per-turn pointing context: the screenshots the LLM saw this turn
+        # (needed to convert tag coordinates from JPEG space → physical px)
+        # and the pre-detected element coordinate (physical px) if any.
+        self._turn_screenshots: List = []
+        self._turn_detected: Optional[tuple] = None
+        # The detected element's exact rectangle (physical px) if the hit came
+        # from UIA/OCR — reused when the LLM echoes the POINT tag so the box
+        # stays pixel-perfect. None for vision hits (we estimate instead).
+        self._turn_detected_bbox: Optional[tuple] = None
+        # Whether a bounding box was already emitted this turn (stops a POINT
+        # tag echo from drawing a second, estimated box over a real one).
+        self._turn_bbox_emitted: bool = False
 
         # Optional subsystems (lazy-init to keep startup fast)
         self._recorder: Optional[lesson_recorder.LessonRecorder] = None
@@ -268,6 +362,8 @@ class CompanionManager(QObject):
             on_level=self._handle_level,
             on_wake=self._handle_wake,
         )
+        # Apply saved wake-word state (the listener defaults to True).
+        self._listener.set_wake_word_enabled(_prefs_get_toggle(_prefs, "wake_word"))
 
         # Background asyncio loop
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -376,6 +472,9 @@ class CompanionManager(QObject):
             elif provider == "copilot":
                 from ai.github_copilot_provider import GitHubCopilotProvider
                 self._llm = GitHubCopilotProvider()
+            elif provider == "opencode":
+                from ai.opencode_provider import OpenCodeProvider
+                self._llm = OpenCodeProvider()
             else:
                 from ai.ollama_provider import OllamaProvider
                 self._llm = OllamaProvider()
@@ -412,6 +511,11 @@ class CompanionManager(QObject):
             elif provider == "openai":
                 from audio.tts.openai_tts_provider import OpenAITTSProvider
                 self._tts = OpenAITTSProvider()
+            elif provider == "kokoro":
+                from audio.tts.kokoro_tts_provider import KokoroTTSProvider
+                self._tts = KokoroTTSProvider(
+                    voice=cfg.kokoro_voice, speed=cfg.kokoro_speed
+                )
             else:
                 from audio.tts.edge_tts_provider import EdgeTTSProvider
                 self._tts = EdgeTTSProvider()
@@ -473,6 +577,12 @@ class CompanionManager(QObject):
             if not transcript.strip():
                 self._emit_state(AppState.IDLE)
                 return
+
+            # Announce the new turn to UI surfaces. Emitted AFTER the empty
+            # check (so spurious captures don't fire) and BEFORE voice-command
+            # short-circuits (so even stop/next/repeat get the breadcrumb in
+            # the panel, matching what the user just said).
+            self.sig_user_asked.emit(transcript)
 
             # ── Voice commands — short-circuit before LLM ──
             if is_stop(transcript):
@@ -541,6 +651,12 @@ class CompanionManager(QObject):
                 screenshots = capture_all_screens()
                 images_b64 = [s.base64_jpeg for s in screenshots]
 
+            # Remember this turn's context for tag-coordinate conversion
+            self._turn_screenshots = screenshots
+            self._turn_detected = None
+            self._turn_detected_bbox = None
+            self._turn_bbox_emitted = False
+
             # 3. Parallel side-work: web search + element locator
             #
             # Pointing now works for EVERY provider:
@@ -559,7 +675,12 @@ class CompanionManager(QObject):
                 search_task = asyncio.create_task(search(transcript))
 
             if screenshots and locate_triggered:
-                shot = screenshots[0]
+                # Analyze the monitor the user is actually working on — the
+                # foreground window's monitor — not whichever one mss lists
+                # first (shots[0] used to point at the wrong screen entirely
+                # on multi-monitor setups).
+                from screen.capture import shot_for_foreground
+                shot = shot_for_foreground(screenshots)
                 # Pointing accuracy upgrade: try the hybrid pointer first.
                 # Tier 1 (UIA tree) is ~5ms and pixel-perfect; tier 2 (OCR)
                 # handles canvas apps. Falls through to the vision LLM grid
@@ -575,8 +696,10 @@ class CompanionManager(QObject):
                     target = None
 
                 if target is not None and target.source in ("uia", "ocr"):
+                    # Target already has .x/.y in physical px — hand it
+                    # through as-is (it quacks like the locators' Detected).
                     async def _ready(t=target):
-                        return (t.x, t.y)
+                        return t
                     locate_task = asyncio.create_task(_ready())
                 elif cfg.anthropic_api_key:
                     # Path A — Anthropic Computer Use (best accuracy)
@@ -589,7 +712,6 @@ class CompanionManager(QObject):
                         physical_height=shot.physical_height,
                         physical_left=shot.physical_left,
                         physical_top=shot.physical_top,
-                        dpi_scale=shot.dpi_scale,
                         screen_index=shot.index,
                         user_question=transcript,
                     ))
@@ -607,7 +729,6 @@ class CompanionManager(QObject):
                             physical_height=shot.physical_height,
                             physical_left=shot.physical_left,
                             physical_top=shot.physical_top,
-                            dpi_scale=shot.dpi_scale,
                             screen_index=shot.index,
                             user_question=transcript,
                             model=self._current_model,
@@ -634,12 +755,34 @@ class CompanionManager(QObject):
                 # Short label guess — first noun phrase after "the"/"where"
                 label = _guess_label(transcript)
                 detected_coord = (int(detected.x), int(detected.y), label)
+                self._turn_detected = (float(detected.x), float(detected.y))
                 # Fire the overlay NOW so the buddy flies over while the LLM
                 # still thinks. Hold dwell until TTS completes.
                 self.sig_point_hold.emit(True)
                 pointing_held = True
                 self.sig_point_at.emit(
                     float(detected.x), float(detected.y), label,
+                )
+                # Frame the element: UIA/OCR carry the real rectangle
+                # (Target.bbox); the vision-grid locator gives only a point,
+                # so estimate a modest box around it.
+                self._turn_detected_bbox = getattr(detected, "bbox", None)
+                self._emit_point_bbox(
+                    float(detected.x), float(detected.y),
+                    self._turn_detected_bbox,
+                )
+                # Diagnostics: which tier won, where, and whether the box is
+                # the element's real extent or an estimate. Run with
+                # CLICKY_DEBUG=1 to see this. UIA/OCR ⇒ no LLM was involved in
+                # locating; "vision" ⇒ the LLM grid locator picked the spot.
+                src = getattr(detected, "source", "vision")
+                log.info(
+                    "pointing: tier=%s coord=(%d,%d) bbox=%s label=%r "
+                    "(bbox is %s)",
+                    src, int(detected.x), int(detected.y),
+                    self._turn_detected_bbox, label,
+                    "EXACT (real element extent)" if self._turn_detected_bbox
+                    else "ESTIMATED (point only, no real rectangle)",
                 )
 
             # ── Per-turn enrichment: code mode, language, OCR, attached docs ──
@@ -705,32 +848,46 @@ class CompanionManager(QObject):
                 full_response += chunk
                 display_buf += chunk
                 self._parse_points(display_buf)
+                display_buf = THINK_RE.sub("", display_buf)
                 display_buf = ANY_TAG_RE.sub("", display_buf)
-                m = ANY_PARTIAL_RE.search(display_buf)
-                if m:
-                    flush = display_buf[: m.start()]
-                    display_buf = display_buf[m.start():]
+                # Hold any unclosed <think> at the tail — emit only the prefix
+                # before it. Next chunk either extends the thought or closes
+                # the tag (after which THINK_RE above removes the whole block).
+                hold = display_buf.find("<think>")
+                if hold >= 0:
+                    flush = display_buf[:hold]
+                    display_buf = display_buf[hold:]
                 else:
-                    flush = display_buf
-                    display_buf = ""
+                    m = ANY_PARTIAL_RE.search(display_buf)
+                    if m:
+                        flush = display_buf[: m.start()]
+                        display_buf = display_buf[m.start():]
+                    else:
+                        flush = display_buf
+                        display_buf = ""
                 if flush:
                     self.sig_response_chunk.emit(flush)
             if display_buf:
-                self.sig_response_chunk.emit(ANY_TAG_RE.sub("", display_buf))
+                hold = display_buf.find("<think>")
+                tail = display_buf[:hold] if hold >= 0 else display_buf
+                tail = THINK_RE.sub("", tail)
+                tail = ANY_TAG_RE.sub("", tail)
+                if tail:
+                    self.sig_response_chunk.emit(tail)
 
-            # 6. Update per-app history
+            # 6. Update per-app history (clean — no think blocks in context)
             history.append(Message(role="user", content=transcript))
-            history.append(Message(role="assistant", content=full_response))
+            history.append(Message(role="assistant", content=_filter_for_speech(full_response)))
             self._app_memory[ak] = history[-20:]
 
             # Multistep: parse numbered steps for later "next" invocations
             if multistep and not self._lesson_steps:
-                steps = _split_steps(full_response)
+                steps = _split_steps(_filter_for_speech(full_response))
                 if len(steps) > 1:
                     self._lesson_steps = steps
                     self._lesson_step_idx = 0
 
-            clean = ANY_TAG_RE.sub("", full_response).strip()
+            clean = _filter_for_speech(full_response)
             self.sig_response_done.emit(clean)
             self._last_response = clean   # for "say it again"
 
@@ -839,22 +996,113 @@ class CompanionManager(QObject):
             pass
         self._emit_state(AppState.IDLE)
 
+    def _tag_to_physical(self, x: float, y: float,
+                         screen_no: int = 1) -> tuple[float, float]:
+        """LLM tag coordinates are guesses against the downscaled JPEG the
+        model saw. Convert to PHYSICAL virtual-desktop px (the overlay's
+        coordinate contract): scale up by physical/JPEG ratio, then add the
+        monitor's physical origin."""
+        shots = self._turn_screenshots or []
+        if not shots:
+            return x, y
+        idx = screen_no - 1
+        shot = shots[idx] if 0 <= idx < len(shots) else shots[0]
+        sx = shot.physical_width / max(1, shot.width)
+        sy = shot.physical_height / max(1, shot.height)
+        return x * sx + shot.physical_left, y * sy + shot.physical_top
+
+    def _tag_scale(self) -> float:
+        """JPEG→physical magnification for sizes (radius, underline width)."""
+        shots = self._turn_screenshots or []
+        if not shots:
+            return 1.0
+        return shots[0].physical_width / max(1, shots[0].width)
+
+    def _emit_point_bbox(self, px: float, py: float,
+                         bbox: Optional[tuple] = None):
+        """Emit the rectangle that frames a pointing target (physical px).
+
+        `bbox` is the element's real (left, top, right, bottom) from UIA/OCR;
+        pass None to draw a modest estimate centred on (px, py) for vision /
+        raw-LLM points. Sets `_turn_bbox_emitted` so a later POINT-tag echo
+        doesn't paint a second box over this one.
+        """
+        if bbox is not None:
+            l, t, r, b = bbox
+        else:
+            l, t, r, b = self._estimate_bbox_for_point(px, py)
+        self.sig_point_bbox.emit(float(l), float(t), float(r), float(b))
+        self._turn_bbox_emitted = True
+
+    def _estimate_bbox_for_point(self, px: float, py: float) -> tuple:
+        """A fallback box sized to the monitor the point lands on.
+
+        A fixed-pixel box looks fine on 1080p but is a tiny dot on a 4K panel,
+        so scale it to a fraction of that monitor's physical size (~10% wide,
+        ~6% tall) with the constant as a floor. Pure geometry lives in the
+        module-level `_estimate_bbox`; this only chooses the size.
+        """
+        w, h = EST_BBOX_W, EST_BBOX_H
+        for s in (self._turn_screenshots or []):
+            try:
+                left, top = s.physical_left, s.physical_top
+                if (left <= px < left + s.physical_width and
+                        top <= py < top + s.physical_height):
+                    w = max(EST_BBOX_W, s.physical_width * 0.10)
+                    h = max(EST_BBOX_H, s.physical_height * 0.06)
+                    break
+            except Exception:
+                continue
+        return _estimate_bbox(px, py, w, h)
+
     def _parse_points(self, text: str):
         for match in POINT_RE.finditer(text):
-            x, y, label, _ = match.groups()
-            self.sig_point_at.emit(float(x), float(y), label.strip())
+            x, y, label, screen_no = match.groups()
+            x, y = float(x), float(y)
+            if self._turn_detected is not None:
+                # The pointing ENGINE (UIA/OCR/vision grid) already located the
+                # element this turn and we fired the buddy + box from that.
+                # The model's job now is only to TALK — its echoed [POINT] tag
+                # is unreliable (thinking models like minimax often emit their
+                # own guessed pixels instead of echoing the injected ones), and
+                # trusting it would yank the buddy + box to the wrong place and
+                # downgrade a pixel-perfect box to an estimate. So we ignore the
+                # tag's coordinates entirely and re-affirm the detected target.
+                dx, dy = self._turn_detected
+                if abs(x - dx) > 3 or abs(y - dy) > 3:
+                    log.info(
+                        "pointing: ignored LLM [POINT:%d,%d] - trusting "
+                        "engine detection at (%d,%d)",
+                        int(x), int(y), int(dx), int(dy),
+                    )
+                self.sig_point_at.emit(dx, dy, label.strip())
+                if not self._turn_bbox_emitted:
+                    self._emit_point_bbox(dx, dy, self._turn_detected_bbox)
+            else:
+                # No engine detection this turn — the model's POINT tag is the
+                # only signal we have. Convert from screenshot space → physical
+                # and frame it with an estimate (it tracks each fresh point).
+                px, py = self._tag_to_physical(x, y, int(screen_no))
+                self.sig_point_at.emit(px, py, label.strip())
+                self._emit_point_bbox(px, py, None)
+                log.info("pointing: LLM-only [POINT] -> physical (%d,%d) %r "
+                         "(estimated box)", int(px), int(py), label.strip())
         for match in ARROW_RE.finditer(text):
             x1, y1, x2, y2 = (float(v) for v in match.groups())
-            self.sig_arrow.emit(x1, y1, x2, y2)
+            self.sig_arrow.emit(*self._tag_to_physical(x1, y1),
+                                *self._tag_to_physical(x2, y2))
         for match in CIRCLE_RE.finditer(text):
             x, y, r, _label = match.groups()
-            self.sig_circle.emit(float(x), float(y), float(r))
+            px, py = self._tag_to_physical(float(x), float(y))
+            self.sig_circle.emit(px, py, float(r) * self._tag_scale())
         for match in UNDERLINE_RE.finditer(text):
             x, y, w = (float(v) for v in match.groups())
-            self.sig_underline.emit(x, y, w)
+            px, py = self._tag_to_physical(x, y)
+            self.sig_underline.emit(px, py, w * self._tag_scale())
         for match in LABEL_RE.finditer(text):
             x, y, txt = match.groups()
-            self.sig_label.emit(float(x), float(y), txt.strip())
+            px, py = self._tag_to_physical(float(x), float(y))
+            self.sig_label.emit(px, py, txt.strip())
 
     def _emit_state(self, state: AppState):
         self._state = state
@@ -863,13 +1111,45 @@ class CompanionManager(QObject):
     # ── Settings ──────────────────────────────────────────────────────────────
 
     def set_model(self, model: str):
+        """Panel dropdown callback — record the user's model choice and
+        persist it under the currently-active provider so it survives a
+        restart."""
         self._current_model = model
+        provider = cfg.llm_provider()
+        # The panel's Ollama slot represents the user's "main" Ollama model;
+        # mirror it into the vision slot (the text slot is journal/code-mode
+        # only and isn't selectable from the panel today).
+        slot = "ollama_vision" if provider == "ollama" else provider
+        if slot:
+            cfg.set_provider_model(slot, model)
 
     def set_active_provider(self, name: str):
-        """Runtime switch between claude / openai / copilot / gemini / ollama."""
+        """Runtime switch between claude / openai / copilot / gemini /
+        opencode / ollama."""
+        # If the user picked a provider whose key isn't set (e.g. a stale
+        # saved preference after they wiped the key), surface a hint and
+        # let the next query fall back to the priority chain. The tray's
+        # click flow routes missing-key providers to the setup dialog
+        # first, so this branch is mostly defensive.
+        try:
+            status = cfg.provider_status().get(name, "ready")
+        except Exception:
+            status = "ready"
+        if status in ("missing_key", "needs_daemon"):
+            self.sig_provider_hint.emit(
+                name, status,
+                {
+                    "missing_key":  f"{name} has no API key set — open the tray to add one.",
+                    "needs_daemon": f"Ollama isn't running — start it from the tray.",
+                }.get(status, f"{name} is not ready."),
+            )
         cfg.set_active_llm(name)
         self._llm = None           # force re-init on next query
-        self._current_model = None
+        # Re-seed _current_model from any saved choice for the new provider,
+        # so the panel's first emit doesn't blow away the user's pick.
+        self._current_model = (
+            _prefs_get_provider_model(_prefs_load(), name) or None
+        )
         # If switching to Copilot and the cached model list is stale (or
         # missing), refresh it in the background so the panel shows the
         # *current* set of models GitHub offers — not stale hardcoded ones.
@@ -880,7 +1160,7 @@ class CompanionManager(QObject):
                     self._submit(self._refresh_copilot_models())
             except Exception:
                 pass
-        elif name in ("claude", "openai", "gemini"):
+        elif name in ("claude", "openai", "gemini", "opencode"):
             try:
                 from ai.model_registry import cache_is_stale as _stale
                 if _stale(name):
@@ -954,16 +1234,20 @@ class CompanionManager(QObject):
 
     def set_web_search(self, enabled: bool):
         self._web_search_enabled = enabled
+        self._persist_toggle("web_search", enabled)
 
     def set_wake_word(self, enabled: bool):
         self._listener.set_wake_word_enabled(enabled)
+        self._persist_toggle("wake_word", enabled)
 
     def set_slow_mode(self, enabled: bool):
         self._slow_mode = enabled
+        self._persist_toggle("slow_mode", enabled)
 
     def set_quiz_mode(self, enabled: bool):
         was = self._quiz_mode
         self._quiz_mode = enabled
+        self._persist_toggle("quiz_mode", enabled)
         if enabled and not was:
             # Kick off the first question immediately so the user doesn't
             # have to ask "begin quiz". Uses the active screen as context.
@@ -1000,7 +1284,7 @@ class CompanionManager(QObject):
             self.sig_response_done.emit(full)
             self._emit_state(AppState.SPEAKING)
             try:
-                await self._get_tts().speak(full)
+                await self._get_tts().speak(_filter_for_speech(full))
             except Exception:
                 pass
         except Exception as e:
@@ -1010,6 +1294,16 @@ class CompanionManager(QObject):
 
     def set_privacy_guard(self, enabled: bool):
         self._privacy_guard = enabled
+        self._persist_toggle("privacy", enabled)
+
+    def _persist_toggle(self, key: str, value: bool) -> None:
+        """Best-effort write of a single toggle into preferences.json."""
+        try:
+            d = _prefs_load()
+            _prefs_set_toggle(d, key, bool(value))
+            _prefs_save(d)
+        except Exception:
+            pass   # never let a disk blip break the tray
 
     @property
     def slow_mode(self) -> bool:  return self._slow_mode
@@ -1100,19 +1394,83 @@ class CompanionManager(QObject):
         except Exception:
             pass
 
+    # ── Voice-engine (TTS) switching ─────────────────────────────────────────
+
+    def set_active_tts(self, name: str):
+        """Tray callback — switch the spoken-voice engine at runtime.
+
+        Drops the cached provider so the next utterance rebuilds with the new
+        engine. For Kokoro, kicks off the one-time model download in the
+        background (idempotent) so the first spoken reply isn't a silent hang.
+        """
+        cfg.set_active_tts(name)
+        self._tts = None
+        if name == "kokoro":
+            self._submit(self._ensure_kokoro_ready())
+
+    def set_kokoro_voice(self, voice: str):
+        """Tray callback — change the Kokoro voice. Updates the live engine in
+        place (no 310 MB model reload) when Kokoro is the active engine."""
+        cfg.set_kokoro_voice(voice)
+        try:
+            from audio.tts.kokoro_tts_provider import KokoroTTSProvider
+            if isinstance(self._tts, KokoroTTSProvider):
+                self._tts.set_voice(voice)
+        except Exception:
+            pass
+
+    async def _ensure_kokoro_ready(self):
+        """Make sure the Kokoro package + model files are present, toasting
+        progress along the way. Safe to call repeatedly."""
+        try:
+            from audio.tts import kokoro_tts_provider as kok
+        except Exception:
+            self.sig_tts_status.emit(
+                "Kokoro needs the kokoro-onnx package — see the README."
+            )
+            return
+        if not kok.is_available():
+            self.sig_tts_status.emit(
+                "Kokoro voice needs one install: pip install kokoro-onnx "
+                "(or uv sync --extra kokoro), then restart."
+            )
+            return
+        if kok.models_present():
+            self.sig_tts_status.emit("Kokoro voice ready — speaking locally, offline.")
+            return
+
+        self.sig_tts_status.emit("Downloading Kokoro voice model (~330 MB, one time)…")
+        last = [0]
+
+        def _progress(pct: int):
+            # Toast at ~25% steps so we inform without spamming the tray.
+            if pct >= last[0] + 25 or pct >= 100:
+                last[0] = pct
+                self.sig_tts_status.emit(f"Kokoro voice model: {pct}%")
+
+        ok = await kok.ensure_models(on_progress=_progress)
+        self.sig_tts_status.emit(
+            "Kokoro voice ready — speaking locally, offline." if ok
+            else "Kokoro model download failed — check your connection and retry."
+        )
+
     # ── Toggle setters for the rest of the new features ──────────────────────
 
     def set_code_mode_auto(self, enabled: bool):
         self._code_mode_auto = enabled
+        self._persist_toggle("code_mode", enabled)
 
     def set_multilang(self, enabled: bool):
         self._multilang = enabled
+        self._persist_toggle("multilang", enabled)
 
     def set_journal(self, enabled: bool):
         self._journal_enabled = enabled
+        self._persist_toggle("journal", enabled)
 
     def set_ocr_enabled(self, enabled: bool):
         self._ocr_enabled = enabled
+        self._persist_toggle("ocr", enabled)
 
     # ── Stop / cancel ─────────────────────────────────────────────────────────
 

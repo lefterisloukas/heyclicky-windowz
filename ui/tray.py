@@ -3,6 +3,16 @@ from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QBrush
 from PyQt6.QtCore import Qt, QSize, pyqtSignal, QObject
 
 from config import cfg
+from preferences import get_toggle as _prefs_get_toggle, load_prefs as _prefs_load
+
+# Friendly engine names for the Voice (TTS) submenu. Order here is the order
+# shown: free-online default, then the offline local option, then key-gated.
+_TTS_LABELS = {
+    "edge_tts":   "Edge (online, free)",
+    "kokoro":     "Kokoro (offline, local)",
+    "openai":     "OpenAI",
+    "elevenlabs": "ElevenLabs",
+}
 
 
 def _make_tray_icon(color: QColor) -> QIcon:
@@ -31,6 +41,9 @@ class TrayManager(QObject):
     on_toggle_quiz_mode   = pyqtSignal(bool)
     on_toggle_privacy     = pyqtSignal(bool)
     on_switch_provider    = pyqtSignal(str)     # "claude" | "openai" | "copilot" | ...
+    on_configure_provider = pyqtSignal(str)     # "openai" | "gemini" | ... → open the setup dialog
+    on_switch_tts         = pyqtSignal(str)     # "edge_tts" | "kokoro" | "openai" | "elevenlabs"
+    on_set_kokoro_voice   = pyqtSignal(str)     # kokoro voice id, e.g. "af_heart"
     on_copilot_login      = pyqtSignal()
     on_copilot_refresh    = pyqtSignal()
     on_ollama_set_model   = pyqtSignal(str, str)   # (kind, name): kind = "vision" | "text"
@@ -68,15 +81,18 @@ class TrayManager(QObject):
         self._tray.setToolTip(
             f"Clicky - AI Companion\nHold {cfg.hotkey} to speak"
         )
-        self._search_enabled = True
-        self._wake_enabled = True
-        self._slow_enabled = False
-        self._quiz_enabled = False
-        self._privacy_enabled = True
-        self._code_enabled = True
-        self._multilang_enabled = True
-        self._journal_enabled = True
-        self._ocr_enabled = True
+        # Hydrate toggle state from saved prefs so the user's last choices
+        # are reflected in the menu immediately on launch.
+        _p = _prefs_load()
+        self._search_enabled    = _prefs_get_toggle(_p, "web_search")
+        self._wake_enabled      = _prefs_get_toggle(_p, "wake_word")
+        self._slow_enabled      = _prefs_get_toggle(_p, "slow_mode")
+        self._quiz_enabled      = _prefs_get_toggle(_p, "quiz_mode")
+        self._privacy_enabled   = _prefs_get_toggle(_p, "privacy")
+        self._code_enabled      = _prefs_get_toggle(_p, "code_mode")
+        self._multilang_enabled = _prefs_get_toggle(_p, "multilang")
+        self._journal_enabled   = _prefs_get_toggle(_p, "journal")
+        self._ocr_enabled       = _prefs_get_toggle(_p, "ocr")
         self._is_recording = False
 
         # Ollama model state — populated by manager via set_ollama_models()
@@ -113,14 +129,51 @@ class TrayManager(QObject):
 
         menu.addSeparator()
 
-        # Model switcher submenu
+        # Model switcher submenu — every provider is always shown so the
+        # tray is the front door. Missing-key providers route to the
+        # setup dialog (on_configure_provider) instead of bare-switching.
         switch_menu = menu.addMenu(f"Model: {providers['llm']}")
         active = providers['llm']
-        for name in cfg.available_llm_providers():
-            label = f"● {name}" if name == active else f"  {name}"
+        status_map = cfg.provider_status()
+        for name, status in status_map.items():
+            label = self._provider_label(name, status, active)
             act = switch_menu.addAction(label)
-            act.triggered.connect(lambda _=False, n=name: self.on_switch_provider.emit(n))
+            if status == "missing_key":
+                # Copilot authenticates via GitHub OAuth (device flow),
+                # not an env-var key, so its missing-key click routes to
+                # the login flow instead of the key/setup dialog.
+                if name == "copilot":
+                    act.triggered.connect(self.on_copilot_login.emit)
+                else:
+                    act.triggered.connect(
+                        lambda _=False, n=name: self.on_configure_provider.emit(n)
+                    )
+            elif status == "needs_daemon":
+                # Ollama without the daemon: click → run the setup wizard.
+                act.triggered.connect(self.on_run_setup.emit)
+            else:  # "ready"
+                act.triggered.connect(
+                    lambda _=False, n=name: self.on_switch_provider.emit(n)
+                )
         switch_menu.addSeparator()
+        # "Configure <active>…" re-opens the setup dialog for reconfigure
+        # (single menu item — see the design discussion). If the active
+        # provider is missing a key, the label changes to "Set up…".
+        active_status = status_map.get(active, "ready")
+        if active == "ollama" and active_status == "needs_daemon":
+            cfg_label = "Start Ollama…"
+            cfg_act = switch_menu.addAction(cfg_label)
+            cfg_act.triggered.connect(self.on_run_setup.emit)
+        elif active == "copilot" and active_status == "missing_key":
+            cfg_label = "Sign in to GitHub Copilot…"
+            cfg_act = switch_menu.addAction(cfg_label)
+            cfg_act.triggered.connect(self.on_copilot_login)
+        else:
+            cfg_label = f"Configure {active}…"
+            cfg_act = switch_menu.addAction(cfg_label)
+            cfg_act.triggered.connect(
+                lambda _=False, n=active: self.on_configure_provider.emit(n)
+            )
         login_act = switch_menu.addAction("Sign in to GitHub Copilot…")
         login_act.triggered.connect(self.on_copilot_login)
         refresh_act = switch_menu.addAction("Refresh Copilot models")
@@ -128,6 +181,9 @@ class TrayManager(QObject):
 
         # ── Ollama-specific submenu (always visible — Ollama is the offline fallback) ──
         self._build_ollama_submenu(menu, providers)
+
+        # ── Voice (TTS) engine + Kokoro voice picker ──
+        self._build_tts_submenu(menu, providers)
 
         menu.addSeparator()
 
@@ -332,6 +388,60 @@ class TrayManager(QObject):
         refresh_act = ol_menu.addAction("Refresh installed models")
         refresh_act.triggered.connect(self.on_ollama_refresh)
 
+    def _build_tts_submenu(self, parent_menu: QMenu, providers: dict):
+        """Voice submenu: pick the TTS engine (Edge / Kokoro / OpenAI /
+        ElevenLabs) and, for Kokoro, the voice. Mirrors the Model submenu's
+        status-aware-row pattern."""
+        active = providers.get("tts", "edge_tts")
+        status = cfg.tts_status()
+
+        tts_menu = parent_menu.addMenu(
+            f"Voice: {_TTS_LABELS.get(active, active)}"
+        )
+
+        for name in ("edge_tts", "kokoro", "openai", "elevenlabs"):
+            st = status.get(name, "ready")
+            act = tts_menu.addAction(self._tts_label(name, st, active))
+            if name in ("openai", "elevenlabs") and st == "missing_key":
+                # No inline key flow for TTS-only providers — show the row so
+                # the user knows it exists, but disable until the key is set.
+                act.setEnabled(False)
+            else:
+                # Edge + Kokoro are always clickable. Clicking a not-yet-ready
+                # Kokoro is intentional: the manager toasts the install command
+                # or kicks off the one-time model download.
+                act.triggered.connect(
+                    lambda _=False, n=name: self.on_switch_tts.emit(n)
+                )
+
+        # ── Kokoro voice picker ──
+        tts_menu.addSeparator()
+        from audio.tts.kokoro_tts_provider import KOKORO_VOICES
+        voice_menu = tts_menu.addMenu("Kokoro voice")
+        active_voice = providers.get("kokoro_voice", "af_heart")
+        for vid, label in KOKORO_VOICES:
+            mark = "● " if vid == active_voice else "  "
+            act = voice_menu.addAction(f"{mark}{label}")
+            act.triggered.connect(
+                lambda _=False, v=vid: self.on_set_kokoro_voice.emit(v)
+            )
+
+    @staticmethod
+    def _tts_label(name: str, status: str, active: str) -> str:
+        """Status-aware row label for a TTS engine."""
+        base = _TTS_LABELS.get(name, name)
+        dot = "● " if name == active else "  "
+        if name == "kokoro":
+            if status == "needs_install":
+                return f"{dot}{base}  (click → install hint)"
+            if status == "needs_download":
+                return f"{dot}{base}  (downloads on first use)"
+            return f"{dot}{base}"
+        if status == "missing_key":
+            env = "OPENAI_API_KEY" if name == "openai" else "ELEVENLABS_API_KEY"
+            return f"  {base}  (set {env})"
+        return f"{dot}{base}"
+
     def set_ollama_models(self, classified: dict):
         """Called by the manager after polling /api/tags. Triggers menu rebuild."""
         self._ollama_installed = {
@@ -343,6 +453,26 @@ class TrayManager(QObject):
     def _on_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.on_show_panel.emit()
+
+    @staticmethod
+    def _provider_label(name: str, status: str, active: str) -> str:
+        """Tray label for a provider row, status-aware.
+
+          ● claude             — active and ready
+          ● gemini (no key…)   — active but missing its key
+          ○ gemini (click…)    — inactive and missing its key
+          ○ ollama (start…)    — inactive, local daemon not running
+        """
+        is_active = name == active
+        if status == "ready":
+            return f"● {name}" if is_active else f"  {name}"
+        if status == "missing_key":
+            if is_active:
+                return f"● {name}  (no key — click to set up)"
+            return f"○ {name}  (click to add key)"
+        if status == "needs_daemon":
+            return f"○ {name}  (start daemon)"
+        return f"  {name}"
 
     def _toggle_search(self, checked: bool):
         self._search_enabled = checked

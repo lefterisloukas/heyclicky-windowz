@@ -61,6 +61,32 @@ def _copilot_login_flow(tray, panel, manager):
 
 
 def main():
+    # ── Diagnostics ───────────────────────────────────────────────────────────
+    # The pointing pipeline logs which tier resolved a target (UIA / OCR /
+    # vision-LLM) and the exact coordinates + bounding box it produced — but
+    # those are INFO-level, so they're invisible unless logging is turned on.
+    # Run `set CLICKY_DEBUG=1` (PowerShell: `$env:CLICKY_DEBUG=1`) before
+    # `uv run python main.py` to print them to the terminal. This is the fast
+    # way to tell whether a mis-point came from the locator or the LLM.
+    import logging
+    # Windows terminals default to cp1252, which can't encode characters like
+    # '→' or emoji — a stray one in a log line or print would raise
+    # UnicodeEncodeError and take down whatever was running. Force UTF-8 so
+    # diagnostics can never crash the app. Best-effort: a redirected/closed
+    # stream may not support reconfigure.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    _debug = os.environ.get("CLICKY_DEBUG", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    logging.basicConfig(
+        level=logging.INFO if _debug else logging.WARNING,
+        format="%(asctime)s  %(name)-16s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -87,6 +113,8 @@ def main():
 
     # Response streaming
     manager.sig_response_chunk.connect(panel.append_response_chunk)
+    # New turn — panel shows the question as a breadcrumb above the response
+    manager.sig_user_asked.connect(panel.start_new_turn)
 
     # Audio level → cursor waveform (+ panel meter)
     manager.sig_audio_level.connect(panel.set_audio_level)
@@ -94,6 +122,7 @@ def main():
 
     # Pointing directives
     manager.sig_point_at.connect(overlay.point_at)
+    manager.sig_point_bbox.connect(overlay.set_point_bbox)
     manager.sig_point_hold.connect(overlay.set_point_hold)
     manager.sig_point_release.connect(overlay.release_point)
 
@@ -106,6 +135,12 @@ def main():
     # Errors
     manager.sig_error.connect(
         lambda e: tray.show_notification("Clicky error", str(e))
+    )
+
+    # Provider-status hints (e.g. user activated a missing-key provider
+    # through some path other than the tray's click → setup flow).
+    manager.sig_provider_hint.connect(
+        lambda prov, _status, msg: tray.show_notification(f"{prov.title()} not ready", msg)
     )
 
     # Panel → Manager
@@ -216,6 +251,68 @@ def main():
         tray.show_notification("Clicky", f"Switched to {name}")
 
     tray.on_switch_provider.connect(_switch)
+
+    # Open the per-provider setup dialog (Tray → click missing-key provider
+    # OR "Configure <active>…"). On accept, writes the new key / base URL
+    # / model to `.env.local` via the cfg setters, then activates the
+    # provider. The dialog never touches the file system itself — the cfg
+    # layer is the single source of truth.
+    def _open_provider_setup(name: str):
+        # Copilot / Ollama don't have env-var keys, so the dialog has no
+        # fields for them. The tray already routes Copilot's missing-key
+        # click to on_copilot_login; this guard is belt-and-suspenders
+        # against any other caller wiring the wrong signal.
+        if name in ("copilot", "ollama"):
+            if name == "copilot":
+                _copilot_login_flow(tray, panel, manager)
+            else:
+                _run_setup_again()
+            return
+        from ui.provider_setup_dialog import ProviderSetupDialog
+        dlg = ProviderSetupDialog(name, parent=panel)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        data = dlg.result_data() or {}
+        if data.get("api_key"):
+            cfg.set_provider_api_key(name, data["api_key"])
+        if "base_url" in data and data["base_url"] is not None:
+            cfg.set_provider_base_url(name, data["base_url"])
+        if data.get("model"):
+            cfg.set_provider_model(name, data["model"])
+        # Activate the provider. `set_active_provider` re-inits the LLM
+        # client, kicks a model-list refresh for non-Ollama providers, and
+        # persists the choice to prefs.
+        manager.set_active_provider(name)
+        panel.refresh_for_provider(name)
+        tray.rebuild_menu()
+        tray.show_notification(
+            f"{name.title()} ready",
+            "Key saved. Switched." if data.get("api_key") is not None
+            else "Updated."
+        )
+
+    tray.on_configure_provider.connect(_open_provider_setup)
+
+    # ── Voice (TTS) engine switching ──────────────────────────────────────
+    def _switch_tts(name: str):
+        from ui.tray import _TTS_LABELS
+        manager.set_active_tts(name)
+        tray.rebuild_menu()                    # move the ● to the new engine
+        tray.show_notification(
+            "Clicky Voice", f"Voice engine: {_TTS_LABELS.get(name, name)}"
+        )
+    tray.on_switch_tts.connect(_switch_tts)
+
+    def _set_kokoro_voice(voice: str):
+        manager.set_kokoro_voice(voice)
+        tray.rebuild_menu()                    # move the ● to the new voice
+    tray.on_set_kokoro_voice.connect(_set_kokoro_voice)
+
+    # Background Kokoro install/download progress → tray toast
+    manager.sig_tts_status.connect(
+        lambda msg: tray.show_notification("Clicky Voice", msg)
+    )
+
     tray.on_stop.connect(manager.stop)
     tray.on_copilot_login.connect(lambda: _copilot_login_flow(tray, panel, manager))
     tray.on_copilot_refresh.connect(manager.refresh_copilot_models)

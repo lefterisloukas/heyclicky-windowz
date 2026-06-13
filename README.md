@@ -84,14 +84,15 @@ The blue triangle sits **35 px right / 25 px below** your real cursor. When you 
 | **OpenAI GPT-4o** | `OPENAI_API_KEY` in `.env` |
 | **GitHub Copilot** | Free for students — device-flow login via tray |
 | **Gemini** | `GOOGLE_API_KEY` in `.env` |
+| **OpenCode** (Zen / Go gateway) | `OPENCODE_API_KEY` in `.env` — flat-rate access to Kimi, Qwen, GLM, MiniMax, DeepSeek… |
 | **Ollama** (local) | Run `ollama serve` — free, always available |
 
-Priority chain (auto-detected): **Claude → OpenAI → Copilot → Gemini → Ollama**
+Priority chain (auto-detected): **Claude → OpenAI → Copilot → Gemini → OpenCode → Ollama**
 
 Switch mid-session from the system tray — takes ~1 second, no restart.
 
 ### 📋 Live Model Lists (Auto-Refreshed)
-- Claude, OpenAI, Gemini: live model list fetched from vendor APIs, **30-day cache**
+- Claude, OpenAI, Gemini, OpenCode: live model list fetched from vendor APIs, **30-day cache**
 - GitHub Copilot: live `/models` endpoint with billing multiplier, **6-hour cache**
 - Free Copilot models auto-prioritised (no premium quota burned by default)
 - Panel model dropdown always reflects the actual available models for your account
@@ -101,7 +102,14 @@ Switch mid-session from the system tray — takes ~1 second, no restart.
 |---|---|---|
 | **ElevenLabs** | Premium voice clone | `ELEVENLABS_API_KEY` |
 | **OpenAI TTS** | High quality | `OPENAI_API_KEY` |
-| **Edge TTS** | Free, 400+ voices | None |
+| **Kokoro** | High quality, **fully offline** (local 82M neural model) | None — `uv sync --extra kokoro` |
+| **Edge TTS** | Free, 400+ voices (online) | None |
+
+Pick your voice engine from the tray: **Voice → Edge / Kokoro / OpenAI / ElevenLabs**.
+**Kokoro** runs entirely on your machine (no key, no internet, no telemetry) — the
+privacy-first alternative to Edge. Install it once with `uv sync --extra kokoro`
+(or `pip install kokoro-onnx`); the ~330 MB model downloads itself on first use and
+its voice is selectable under **Voice → Kokoro voice**.
 
 ### 🗣️ Multi-Provider STT
 | Provider | Speed | Key needed |
@@ -240,6 +248,7 @@ Create `.env` in the project root (copy from `.env.example`):
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 GOOGLE_API_KEY=AIza...
+OPENCODE_API_KEY=sk-opencode-...   # OpenCode Go (flat-rate) — no BASE_URL needed
 
 # ── STT (all optional — falls back to Faster-Whisper) ─────
 DEEPGRAM_API_KEY=...
@@ -247,6 +256,9 @@ DEEPGRAM_API_KEY=...
 # ── TTS (all optional — falls back to Edge TTS) ───────────
 ELEVENLABS_API_KEY=...
 ELEVENLABS_VOICE_ID=...
+# Kokoro (offline, no key): uv sync --extra kokoro, then Voice → Kokoro in the tray
+# CLICKY_TTS=kokoro
+# CLICKY_KOKORO_VOICE=af_heart
 
 # ── Web Search (optional — falls back to DuckDuckGo) ──────
 TAVILY_API_KEY=...
@@ -259,6 +271,8 @@ OLLAMA_MODEL=llama3.2-vision
 CLICKY_HOTKEY=ctrl+alt+space
 WHISPERCPP_MODEL=base.en
 ```
+
+> **OpenCode note:** The default base URL is the **Go flat-rate plan** (`https://opencode.ai/zen/go/v1`) — you don't need to set `OPENCODE_BASE_URL` for this. Only set it if you're on the **pay-per-token Zen plan** (`https://opencode.ai/zen/v1`) or a self-hosted endpoint.
 
 ### 4. GitHub Copilot (free for students)
 ```
@@ -357,7 +371,7 @@ See [BUILD.md](BUILD.md) for full packaging instructions including Inno Setup in
 
 ### Tray Menu
 Right-click the tray icon → full menu including:
-- Provider switcher (Claude / OpenAI / Copilot / Gemini / Ollama)
+- Provider switcher (Claude / OpenAI / Copilot / Gemini / OpenCode / Ollama)
 - Tutor Mode submenus
 - Lesson Recording controls
 - Workflow Capture controls
@@ -388,7 +402,7 @@ main.py
   │     ├── ai.web_search       # DuckDuckGo + Tavily + citation builder
   │     ├── ai.element_locator  # Claude Computer Use → exact (x, y) pixel
   │     ├── ai.model_registry   # live model lists with 30-day cache
-  │     ├── LLM provider        # Claude / OpenAI / Copilot / Gemini / Ollama
+  │     ├── LLM provider        # Claude / OpenAI / Copilot / Gemini / OpenCode / Ollama
   │     └── TTS provider        # ElevenLabs / OpenAI / Edge TTS
   ├── CursorOverlay             # transparent click-through Qt window
   │     ├── Blue triangle buddy (spring-follows cursor)
@@ -438,6 +452,7 @@ clicky-windows/
 │   ├── claude_provider.py       # Anthropic Claude
 │   ├── openai_provider.py       # OpenAI GPT-4o
 │   ├── gemini_provider.py       # Google Gemini (via httpx)
+│   ├── opencode_provider.py     # OpenCode gateway (opencode.ai Zen/Go, OpenAI-compatible)
 │   ├── ollama_provider.py       # Local Ollama
 │   ├── github_copilot_provider.py  # Copilot OAuth + live /models
 │   ├── element_locator.py       # Computer Use → pixel coords
@@ -503,6 +518,9 @@ clicky-windows/
 | `ANTHROPIC_API_KEY` | — | Claude LLM + Computer Use pointing |
 | `OPENAI_API_KEY` | — | GPT-4o LLM + Whisper STT + OpenAI TTS |
 | `GOOGLE_API_KEY` | — | Gemini LLM |
+| `OPENCODE_API_KEY` | — | OpenCode gateway — get yours at [opencode.ai](https://opencode.ai). If set, OpenCode always appears in the tray. |
+| `OPENCODE_BASE_URL` | `https://opencode.ai/zen/go/v1` | Go flat-rate tier (default). Only set to `https://opencode.ai/zen/v1` if you're on the pay-per-token Zen plan. |
+| `OPENCODE_MODEL` | `kimi-k2.6` | Default model. Panel dropdown lists all live models fetched from the gateway (e.g. `minimax-m3`, `qwen-vl-max`, `deepseek-chat`). |
 | `DEEPGRAM_API_KEY` | — | Deepgram STT |
 | `ELEVENLABS_API_KEY` | — | ElevenLabs TTS |
 | `ELEVENLABS_VOICE_ID` | — | Your ElevenLabs voice clone ID |
@@ -513,7 +531,7 @@ clicky-windows/
 | `OLLAMA_TEXT_MODEL` | *(empty)* | Ollama model for Code Mode + journal Q&A |
 | `CLICKY_HOTKEY` | `ctrl+alt+space` | Global push-to-talk combo |
 | `CLICKY_STT` | *(auto)* | Force STT: `deepgram`/`openai`/`whisper_cpp`/`faster_whisper` |
-| `CLICKY_ACTIVE_LLM` | *(auto)* | Force LLM: `claude`/`openai`/`copilot`/`gemini`/`ollama` |
+| `CLICKY_ACTIVE_LLM` | *(auto)* | Force LLM: `claude`/`openai`/`copilot`/`gemini`/`opencode`/`ollama` |
 | `WHISPER_MODEL` | `base` | Faster-Whisper model (`tiny`/`base`/`small`/`medium`) |
 | `WHISPERCPP_MODEL` | `base.en` | whisper.cpp model size |
 

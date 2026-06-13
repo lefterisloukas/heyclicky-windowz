@@ -13,9 +13,11 @@ from ui.design import (
     PANEL_QSS, PANEL_WIDTH, PANEL_HEIGHT, PANEL_RADIUS,
     STATE_IDLE, STATE_LISTENING, STATE_THINKING, STATE_SPEAKING,
     FONT_TITLE, FONT_STATUS, FONT_RESPONSE, FONT_LABEL,
-    SURFACE, TEXT_SECONDARY, BORDER, ANIM_FAST_MS
+    SURFACE, TEXT_SECONDARY, BORDER, ANIM_FAST_MS,
+    BLUE_GLOW,
 )
 from config import cfg
+from preferences import get_provider_model as _prefs_get_provider_model, load_prefs as _prefs_load
 
 
 class AppState(Enum):
@@ -87,15 +89,16 @@ class WaveformWidget(QWidget):
 
 
 PROVIDER_LABELS = {
-    "claude":  "Claude",
-    "openai":  "GPT-4o",
-    "gemini":  "Gemini",
-    "copilot": "Copilot",
-    "ollama":  f"Ollama ({cfg.ollama_model})",
+    "claude":   "Claude",
+    "openai":   "GPT-4o",
+    "gemini":   "Gemini",
+    "copilot":  "Copilot",
+    "opencode": "OpenCode",
+    "ollama":   f"Ollama ({cfg.ollama_model})",
 }
 
 # Provider model lists are fetched live from each vendor's /models endpoint
-# (see ai/model_registry.py for Claude/OpenAI/Gemini and
+# (see ai/model_registry.py for Claude/OpenAI/Gemini/OpenCode and
 # ai/github_copilot_provider.py for Copilot). The hardcoded lists below are
 # only used as offline fallbacks when no cache exists yet.
 
@@ -230,10 +233,35 @@ class CompanionPanel(QWidget):
         self._waveform.setVisible(False)
         root.addWidget(self._waveform)
 
-        # Response area
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Response area — a small breadcrumb header (set per turn) above
+        # the streaming body. Both live inside one scroll area.
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # The viewport is its own widget and paints a default (white on
+        # Windows) background unless we mark it translucent. The QSS rule
+        # `QScrollArea { background: transparent }` only covers the frame,
+        # not the viewport — without this the response area bleeds white
+        # and the breadcrumb's alpha tint renders as a solid bright blue.
+        self._scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # Match the panel's WA_TranslucentBackground so the container
+        # doesn't fall back to a system-default (light) background.
+        response_container = QWidget()
+        response_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        response_layout = QVBoxLayout(response_container)
+        response_layout.setContentsMargins(0, 0, 0, 0)
+        response_layout.setSpacing(8)
+
+        self._response_header = QLabel()
+        self._response_header.setObjectName("response_header")
+        self._response_header.setWordWrap(True)
+        self._response_header.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._response_header.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._response_header.setTextFormat(Qt.TextFormat.RichText)
+        # Styling lives in PANEL_QSS (QLabel#response_header) so it stays in
+        # sync with the rest of the design tokens.
+        response_layout.addWidget(self._response_header)
+
         self._response_label = QLabel()
         self._response_label.setObjectName("response")
         self._response_label.setFont(FONT_RESPONSE)
@@ -241,8 +269,13 @@ class CompanionPanel(QWidget):
         self._response_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._response_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._response_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        scroll.setWidget(self._response_label)
-        root.addWidget(scroll, stretch=1)
+        # Plain text — don't let QLabel auto-detect "starts with <…>" as HTML,
+        # which would corrupt LLM text like "Click on the <Settings> button".
+        self._response_label.setTextFormat(Qt.TextFormat.PlainText)
+        response_layout.addWidget(self._response_label, stretch=1)
+
+        self._scroll.setWidget(response_container)
+        root.addWidget(self._scroll, stretch=1)
 
         # Push-to-talk button
         self._ptt_btn = QPushButton("Say 'Clicky' or hold Ctrl+Alt+Space")
@@ -282,23 +315,42 @@ class CompanionPanel(QWidget):
         if provider == "copilot":
             for mid, label in _copilot_model_choices():
                 self._model_combo.addItem(label, userData=mid)
-        elif provider in ("claude", "openai", "gemini"):
+        elif provider in ("claude", "openai", "gemini", "opencode"):
             try:
                 from ai.model_registry import cached_models
                 for m in cached_models(provider):
                     label = m["id"]
+                    tags = []
                     if not m.get("vision"):
-                        label += "  (no vision)"
+                        tags.append("no vision")
+                    if m.get("thinking"):
+                        tags.append("reasoning")
+                    if tags:
+                        label += "  (" + ", ".join(tags) + ")"
                     self._model_combo.addItem(label, userData=m["id"])
             except Exception:
                 self._model_combo.addItem("default", userData="default")
         else:   # ollama
             self._model_combo.addItem(cfg.ollama_model, userData=cfg.ollama_model)
+        # Restore the user's last pick for this provider, if it's still in
+        # the list (matching by userData, not label). Falls back to index 0.
+        self._restore_saved_model(provider)
         self._model_combo.blockSignals(False)
         # Fire once with the new default model id (NOT the display label) so
         # the manager picks it up — important when label != id.
         if self._model_combo.count():
             self.on_model_changed.emit(self._model_combo.currentData() or self._model_combo.currentText())
+
+    def _restore_saved_model(self, provider: str) -> None:
+        """Select the saved model in the combo if it still exists."""
+        slot = "ollama_vision" if provider == "ollama" else provider
+        saved = _prefs_get_provider_model(_prefs_load(), slot) if slot else None
+        if not saved:
+            return
+        for i in range(self._model_combo.count()):
+            if self._model_combo.itemData(i) == saved:
+                self._model_combo.setCurrentIndex(i)
+                return
 
     def refresh_for_provider(self, provider: str):
         """Called from outside when the active provider is switched at runtime."""
@@ -333,15 +385,47 @@ class CompanionPanel(QWidget):
         self._response_label.setText(text)
 
     def append_response_chunk(self, chunk: str):
+        if not chunk:
+            return
+        sb = self._scroll.verticalScrollBar() if self._scroll is not None else None
+        # Only follow the stream if the user is already pinned to the bottom.
+        # If they've scrolled up to read, leave them there — otherwise the
+        # next chunk yanks them back and the panel feels un-scrollable.
+        at_bottom = sb is None or sb.value() >= sb.maximum() - 4
         self._response_text += chunk
         self._response_label.setText(self._response_text)
+        if at_bottom and sb is not None:
+            sb.setValue(sb.maximum())
 
     def set_audio_level(self, rms: float):
         self._waveform.set_level(rms)
 
+    def start_new_turn(self, transcript: str):
+        """Called by the manager right after STT succeeds. Updates the
+        breadcrumb to the new question, clears the response body, and
+        scrolls to the top so the new answer streams in below it."""
+        escaped = (
+            transcript.replace("&", "&amp;")
+                     .replace("<", "&lt;")
+                     .replace(">", "&gt;")
+        )
+        # "You" tag uses the provider-badge text color (lighter BLUE_GLOW)
+        # so it pairs visually with the rest of the accent. Transcript uses
+        # TEXT_PRIMARY-equivalent for readability on the tinted background.
+        self._response_header.setText(
+            f"<span style='color: rgb(140,180,255); font-size: 11px;'>"
+            f"<b>🗣 You</b></span><br>"
+            f"<span style='color: rgb(240,240,245);'>{escaped}</span>"
+        )
+        self._response_text = ""
+        self._response_label.setText("")
+        if self._scroll is not None:
+            self._scroll.verticalScrollBar().setValue(0)
+
     def clear_response(self):
         self._response_text = ""
         self._response_label.setText("")
+        self._response_header.setText("")
 
     def show_copilot_code(self, user_code: str, verification_uri: str):
         """Thread-safe: can be called from any thread. Emits a queued signal
@@ -357,6 +441,7 @@ class CompanionPanel(QWidget):
     def _on_copilot_code(self, user_code: str, verification_uri: str):
         self.show()   # bring panel to front
         self.raise_()
+        self._response_header.setText("")  # clear stale breadcrumb
         self._response_text = (
             "── GitHub Copilot Sign-In ──\n\n"
             f"1.  Open:  {verification_uri}\n\n"
@@ -369,6 +454,7 @@ class CompanionPanel(QWidget):
         self._status_label.setText("Waiting for Copilot authorization…")
 
     def _on_copilot_error(self, error: str):
+        self._response_header.setText("")  # clear stale breadcrumb
         self._response_text = f"Copilot login failed:\n\n{error}"
         self._response_label.setText(self._response_text)
 
@@ -381,11 +467,11 @@ class CompanionPanel(QWidget):
         if event.buttons() == Qt.MouseButton.LeftButton and hasattr(self, '_drag_pos'):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
 
-    # ── Painting: rounded glass background ───────────────────────────────────
+    # ── Painting: rounded opaque background ───────────────────────────────────
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QBrush(QColor(18, 18, 22, 235)))
+        painter.setBrush(QBrush(QColor(18, 18, 22, 255)))
         painter.setPen(QPen(QColor(60, 60, 75, 180), 1))
         painter.drawRoundedRect(self.rect(), PANEL_RADIUS, PANEL_RADIUS)
         painter.end()

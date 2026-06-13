@@ -59,13 +59,47 @@ python main.py
 
 ✅ Blue buddy flies via bezier arc to the search bar  
 ✅ Pulsing highlight ring appears around it  
+✅ A rounded blue **bounding-box rectangle** frames the whole element,
+   pulsing in sync with the ring (so you can see *what* Clicky means, not
+   just a point)  
 ✅ Speech bubble shows "search bar"  
 ✅ Clicky says *"That's the Google search bar"* (or similar)  
-✅ Buddy returns to cursor after TTS ends  
+✅ Box + ring clear when the buddy returns to the cursor after TTS ends  
+
+**Bounding-box accuracy by tier** — the box hugs the element exactly when the
+hit came from UIA or OCR (the common case: browsers, VS Code, Office, Electron,
+native Win32). When neither matches and Clicky falls back to the vision-grid
+locator, the box is a modest **estimate** centred on the point — roughly
+button-sized, framing the region rather than the exact pixels.
 
 **Also test:**
-- *"where is the sign in button?"*
-- *"where is the address bar?"*
+- *"where is the sign in button?"* — box should tightly wrap the button (UIA)
+- *"where is the address bar?"* — box should wrap the full URL bar
+- A canvas app with no UIA tree (e.g. Figma/Photoshop) — box comes from OCR
+  text bounds, or the estimate if nothing matches
+
+---
+
+## 4b. Multi-Monitor / Mixed DPI
+
+> Requires two monitors, ideally with DIFFERENT Windows display scales
+> (e.g. a 175% laptop/4K panel + a 100% external). Settings → System →
+> Display shows each monitor's scale.
+
+1. Move the mouse around EVERY part of the primary monitor — corners,
+   center, edges
+2. Repeat on the secondary monitor
+3. Drag the mouse across the seam between the monitors
+
+✅ Buddy stays glued ~35px right / ~25px below the real cursor everywhere —
+   no drift that grows with distance from the top-left  
+✅ Buddy crosses the monitor seam smoothly (no teleport, no vanish)  
+✅ Buddy is visible in the bottom half of a high-scale (e.g. 175%) monitor  
+4. Ask *"where is the search bar?"* with the browser on the secondary monitor  
+✅ Ring + buddy land on the element, not offset by the scale factor  
+✅ The bounding-box rectangle wraps the element on the secondary monitor at the
+   right size — no DPI drift (it's converted physical → per-screen logical at
+   paint time, same as the ring)  
 
 ---
 
@@ -123,6 +157,24 @@ python main.py
 ✅ Clicky answers using the new provider  
 
 3. Switch back to Claude  
+
+---
+
+## 9b. OpenCode Provider
+
+> Requires `OPENCODE_API_KEY` in `.env` (key from opencode.ai/auth).
+> Default endpoint is the Go plan; pay-per-token users also set
+> `OPENCODE_BASE_URL=https://opencode.ai/zen/v1`.
+
+1. Right-click tray → **Model:** → pick **opencode**
+2. ✅ Toast: *"Switched to opencode"*; panel badge shows **OpenCode**
+3. ✅ Model dropdown lists the gateway's live models (kimi-k2.6, glm-5.1,
+   minimax-m3, …) — vision-capable models first, text-only tagged
+   *(no vision)*
+4. Ask *"what's on my screen?"* with a vision model (e.g. kimi-k2.6)
+   ✅ Answer describes the actual screen
+5. Pick a *(no vision)* model (e.g. glm-5.1) and ask the same
+   ✅ Clicky answers gracefully (says it can't see the screen) — no API error
 
 ---
 
@@ -325,12 +377,82 @@ python main.py
 
 ---
 
+## 24a. Kokoro Offline Voice
+
+> Requires the extra: `uv sync --extra kokoro` (or `pip install kokoro-onnx`).
+
+1. Tray → **Voice**
+
+✅ Submenu lists Edge / Kokoro / OpenAI / ElevenLabs with the active one dotted (●)  
+✅ Without the package, the **Kokoro** row reads `(click → install hint)`; clicking it toasts the `pip install kokoro-onnx` command  
+
+2. With the package installed, click **Voice → Kokoro** (first time only)
+
+✅ Tray toasts *"Downloading Kokoro voice model (~330 MB, one time)…"* then percentage, then *"Kokoro voice ready"*  
+✅ Model lands in `%LOCALAPPDATA%\Clicky\kokoro\` (`kokoro-v1.0.onnx`, `voices-v1.0.bin`)  
+
+3. Ask a question
+
+✅ Answer is spoken by Kokoro — **fully offline** (kill your network and it still speaks)  
+✅ **Esc** cuts the Kokoro audio mid-sentence, same as Edge  
+
+4. Tray → **Voice → Kokoro voice → George — UK male**, then ask again
+
+✅ Voice switches to British male with no re-download (no model reload)  
+✅ Choice survives an app restart (persisted to `preferences.json`)  
+
+---
+
 ## 25. Tray Journal Folder
 
 1. Tray → **Journal → Open journal folder**
 
 ✅ Explorer opens `%LOCALAPPDATA%\Clicky\`  
 ✅ You can see `journal.db` and recordings  
+
+---
+
+## 26. Persisted Preferences (Tray Choices Survive Restart)
+
+> Verifies the active LLM provider, the per-provider model, and all tray
+> toggles (web search, wake word, slow mode, quiz mode, privacy guard,
+> code mode, multilang, journal, OCR) are saved to
+> `%LOCALAPPDATA%\Clicky\preferences.json` and reloaded on the next
+> launch.
+
+1. Right-click tray → **Model:** → pick a provider other than the
+   current default (e.g. `opencode`)
+2. Open the panel's **Model:** dropdown and pick a specific model
+   (e.g. `kimi-k2.6`)
+3. From the tray, change a few toggles away from their defaults:
+   - **Tutor Mode → Quiz Mode** ON
+   - **Web Search** OFF
+   - **Wake word 'Clicky'** OFF
+   - **Tutor Mode → OCR Fallback** OFF
+4. **Quit Clicky** (tray → Quit)
+5. Relaunch with `uv run python main.py`
+
+   ✅ First-launch tray toast shows the LLM you picked (e.g. *LLM: opencode*)
+   ✅ Right-click tray → the menu shows the bullets you set:
+   - `Model: opencode` (with `● opencode` ticked)
+   - `Quiz Mode: ON`
+   - `Web Search: OFF`
+   - `Wake word 'Clicky': OFF`
+   - `OCR Fallback: OFF`
+   ✅ Open the panel — the **Model:** dropdown shows the model you
+   picked (e.g. `kimi-k2.6`), not the first item in the cached list
+
+6. Open `%LOCALAPPDATA%\Clicky\preferences.json` in any editor
+
+   ✅ JSON contains an `active_llm`, a `models.opencode` entry, and a
+   `toggles` block with all 9 keys at the values you chose.
+
+7. Corrupt-file recovery:
+   - Quit Clicky
+   - Replace `preferences.json` with the literal text `not json {`
+   - Relaunch
+   ✅ App starts normally with default toggles (no crash, no missing
+   dialog). Delete the corrupt file to reset.
 
 ---
 

@@ -32,8 +32,20 @@ edge-tts>=6.1.10
 # TTS - premium (optional)
 elevenlabs>=1.0.0
 
+# TTS - offline neural (optional, no key, fully local). Reuses onnxruntime
+# (already pulled by rapidocr) + bundles espeak-ng via espeakng-loader, so
+# nothing extra to install on Windows. Enables "Voice → Kokoro" in the tray;
+# the ~330MB model auto-downloads to %LOCALAPPDATA%\Clicky\kokoro on first use.
+# kokoro-onnx>=0.4.9
+
 # Web search
 tavily-python>=0.3.0
+
+# Pointing — pixel-perfect tiers of ai/hybrid_pointer.py.
+# Without these the hybrid pointer silently degrades to the vision-LLM
+# fallback (~25-50px at best) for EVERY pointing query.
+uiautomation>=2.0.0
+rapidocr-onnxruntime>=1.4.0
 
 # Utilities
 python-dotenv>=1.0.0

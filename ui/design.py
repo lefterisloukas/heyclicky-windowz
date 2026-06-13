@@ -44,7 +44,7 @@ CURSOR_ANIM_MS = 600
 # ── Stylesheets ───────────────────────────────────────────────────────────────
 PANEL_QSS = f"""
 QWidget#panel {{
-    background-color: rgba(18, 18, 22, 235);
+    background-color: rgb(18, 18, 22);
     border: 1px solid rgba(60, 60, 75, 180);
     border-radius: {PANEL_RADIUS}px;
 }}
@@ -65,6 +65,15 @@ QLabel#response {{
     font-size: 13px;
     color: rgb(220, 220, 230);
     padding: 8px;
+}}
+QLabel#response_header {{
+    font-size: 13px;
+    color: rgb(240, 240, 245);
+    background-color: rgba(0, 120, 255, 71);
+    border: 1px solid rgba(0, 120, 255, 80);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin: 0px 0px 6px 0px;
 }}
 QPushButton#hotkey_btn {{
     background-color: rgba(0, 120, 255, 30);
