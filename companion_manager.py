@@ -292,6 +292,7 @@ class CompanionManager(QObject):
     sig_recording_state     = pyqtSignal(bool, str)       # (is_recording, output_dir)
     sig_provider_hint       = pyqtSignal(str, str)        # (provider, status) — non-blocking hint (e.g. "no key")
     sig_tts_status          = pyqtSignal(str)             # voice-engine status toast (Kokoro install / download / ready)
+    sig_stt_status          = pyqtSignal(str)             # dictation-engine status toast (Parakeet install / download / ready)
 
     def __init__(self):
         super().__init__()
@@ -483,7 +484,10 @@ class CompanionManager(QObject):
     def _get_stt(self):
         if self._stt is None:
             provider = cfg.stt_provider()
-            if provider == "deepgram":
+            if provider == "parakeet":
+                from audio.stt.parakeet_stt import ParakeetSTT
+                self._stt = ParakeetSTT()
+            elif provider == "deepgram":
                 from audio.stt.deepgram_stt import DeepgramSTT
                 self._stt = DeepgramSTT()
             elif provider == "openai":
@@ -1452,6 +1456,55 @@ class CompanionManager(QObject):
         self.sig_tts_status.emit(
             "Kokoro voice ready — speaking locally, offline." if ok
             else "Kokoro model download failed — check your connection and retry."
+        )
+
+    # ── Dictation-engine (STT) switching ─────────────────────────────────────
+
+    def set_active_stt(self, name: str):
+        """Tray callback — switch the dictation (speech-to-text) engine at runtime.
+
+        Drops the cached provider so the next utterance rebuilds with the new
+        engine. For Parakeet, kicks off the one-time model download in the
+        background (idempotent) so the first dictation isn't a silent hang.
+        """
+        cfg.set_active_stt(name)
+        self._stt = None
+        if name == "parakeet":
+            self._submit(self._ensure_parakeet_ready())
+
+    async def _ensure_parakeet_ready(self):
+        """Make sure the sherpa-onnx package + Parakeet model files are present,
+        toasting progress along the way. Safe to call repeatedly."""
+        try:
+            from audio.stt import parakeet_stt as pk
+        except Exception:
+            self.sig_stt_status.emit(
+                "Parakeet needs the sherpa-onnx package — see the README."
+            )
+            return
+        if not pk.is_available():
+            self.sig_stt_status.emit(
+                "Parakeet dictation needs one install: pip install sherpa-onnx "
+                "(or uv sync --extra parakeet), then restart."
+            )
+            return
+        if pk.models_present():
+            self.sig_stt_status.emit("Parakeet ready — transcribing locally, offline.")
+            return
+
+        self.sig_stt_status.emit("Downloading Parakeet model (~640 MB, one time)…")
+        last = [0]
+
+        def _progress(pct: int):
+            # Toast at ~25% steps so we inform without spamming the tray.
+            if pct >= last[0] + 25 or pct >= 100:
+                last[0] = pct
+                self.sig_stt_status.emit(f"Parakeet model: {pct}%")
+
+        ok = await pk.ensure_models(on_progress=_progress)
+        self.sig_stt_status.emit(
+            "Parakeet ready — transcribing locally, offline." if ok
+            else "Parakeet model download failed — check your connection and retry."
         )
 
     # ── Toggle setters for the rest of the new features ──────────────────────

@@ -14,6 +14,16 @@ _TTS_LABELS = {
     "elevenlabs": "ElevenLabs",
 }
 
+# Friendly engine names for the Dictation (STT) submenu. Parakeet is the offline
+# local default; Faster-Whisper is the always-available multilingual fallback.
+_STT_LABELS = {
+    "parakeet":       "Parakeet (offline, default)",
+    "faster_whisper": "Faster-Whisper (offline, ~99 langs)",
+    "whisper_cpp":    "Whisper.cpp (offline)",
+    "deepgram":       "Deepgram",
+    "openai":         "OpenAI Whisper",
+}
+
 
 def _make_tray_icon(color: QColor) -> QIcon:
     """Generate a simple coloured circle as the tray icon.
@@ -44,6 +54,7 @@ class TrayManager(QObject):
     on_configure_provider = pyqtSignal(str)     # "openai" | "gemini" | ... → open the setup dialog
     on_switch_tts         = pyqtSignal(str)     # "edge_tts" | "kokoro" | "openai" | "elevenlabs"
     on_set_kokoro_voice   = pyqtSignal(str)     # kokoro voice id, e.g. "af_heart"
+    on_switch_stt         = pyqtSignal(str)     # "parakeet" | "faster_whisper" | "whisper_cpp" | "deepgram" | "openai"
     on_copilot_login      = pyqtSignal()
     on_copilot_refresh    = pyqtSignal()
     on_ollama_set_model   = pyqtSignal(str, str)   # (kind, name): kind = "vision" | "text"
@@ -181,6 +192,9 @@ class TrayManager(QObject):
 
         # ── Ollama-specific submenu (always visible — Ollama is the offline fallback) ──
         self._build_ollama_submenu(menu, providers)
+
+        # ── Dictation (STT) engine picker ──
+        self._build_stt_submenu(menu, providers)
 
         # ── Voice (TTS) engine + Kokoro voice picker ──
         self._build_tts_submenu(menu, providers)
@@ -387,6 +401,51 @@ class TrayManager(QObject):
         ol_menu.addSeparator()
         refresh_act = ol_menu.addAction("Refresh installed models")
         refresh_act.triggered.connect(self.on_ollama_refresh)
+
+    def _build_stt_submenu(self, parent_menu: QMenu, providers: dict):
+        """Dictation submenu: pick the STT engine (Parakeet / Faster-Whisper /
+        Whisper.cpp / Deepgram / OpenAI). Mirrors the Voice submenu's
+        status-aware-row pattern."""
+        active = providers.get("stt", "faster_whisper")
+        status = cfg.stt_status()
+
+        stt_menu = parent_menu.addMenu(
+            f"Dictation: {_STT_LABELS.get(active, active)}"
+        )
+
+        for name in ("parakeet", "faster_whisper", "whisper_cpp", "deepgram", "openai"):
+            st = status.get(name, "ready")
+            act = stt_menu.addAction(self._stt_label(name, st, active))
+            if name in ("deepgram", "openai") and st == "missing_key":
+                # No inline key flow for STT-only providers — show the row so the
+                # user knows it exists, but disable until the key is set.
+                act.setEnabled(False)
+            else:
+                # Parakeet + the Whisper engines are always clickable. Clicking a
+                # not-yet-ready Parakeet is intentional: the manager toasts the
+                # install command or kicks off the one-time model download.
+                act.triggered.connect(
+                    lambda _=False, n=name: self.on_switch_stt.emit(n)
+                )
+
+    @staticmethod
+    def _stt_label(name: str, status: str, active: str) -> str:
+        """Status-aware row label for a dictation engine."""
+        base = _STT_LABELS.get(name, name)
+        dot = "● " if name == active else "  "
+        if name == "parakeet":
+            tail = "  (25 EU languages)"
+            if status == "needs_install":
+                return f"{dot}{base}{tail}  (click → install hint)"
+            if status == "needs_download":
+                return f"{dot}{base}{tail}  (downloads on first use)"
+            return f"{dot}{base}{tail}"
+        if name == "whisper_cpp" and status == "needs_install":
+            return f"  {base}  (pip install pywhispercpp)"
+        if status == "missing_key":
+            env = "DEEPGRAM_API_KEY" if name == "deepgram" else "OPENAI_API_KEY"
+            return f"  {base}  (set {env})"
+        return f"{dot}{base}"
 
     def _build_tts_submenu(self, parent_menu: QMenu, providers: dict):
         """Voice submenu: pick the TTS engine (Edge / Kokoro / OpenAI /

@@ -313,6 +313,21 @@ def main():
         lambda msg: tray.show_notification("Clicky Voice", msg)
     )
 
+    # ── Dictation (STT) engine switching ──────────────────────────────────
+    def _switch_stt(name: str):
+        from ui.tray import _STT_LABELS
+        manager.set_active_stt(name)
+        tray.rebuild_menu()                    # move the ● to the new engine
+        tray.show_notification(
+            "Clicky Dictation", f"Dictation engine: {_STT_LABELS.get(name, name)}"
+        )
+    tray.on_switch_stt.connect(_switch_stt)
+
+    # Background Parakeet install/download progress → tray toast
+    manager.sig_stt_status.connect(
+        lambda msg: tray.show_notification("Clicky Dictation", msg)
+    )
+
     tray.on_stop.connect(manager.stop)
     tray.on_copilot_login.connect(lambda: _copilot_login_flow(tray, panel, manager))
     tray.on_copilot_refresh.connect(manager.refresh_copilot_models)
