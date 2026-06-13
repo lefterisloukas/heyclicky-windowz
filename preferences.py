@@ -144,6 +144,16 @@ def set_active_tts(d: dict, name: str) -> None:
     d["active_tts"] = (name or "").strip().lower()
 
 
+def get_active_stt(prefs: dict) -> str | None:
+    """The user's last-chosen STT engine (parakeet / deepgram / openai / whisper_cpp / faster_whisper)."""
+    v = prefs.get("active_stt")
+    return v if isinstance(v, str) and v.strip() else None
+
+
+def set_active_stt(d: dict, name: str) -> None:
+    d["active_stt"] = (name or "").strip().lower()
+
+
 def get_kokoro_voice(prefs: dict) -> str | None:
     v = prefs.get("kokoro_voice")
     return v if isinstance(v, str) and v.strip() else None

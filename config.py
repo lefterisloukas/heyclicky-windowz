@@ -6,12 +6,14 @@ from dotenv import load_dotenv
 
 from preferences import (
     get_active_llm as _prefs_get_active_llm,
+    get_active_stt as _prefs_get_active_stt,
     get_active_tts as _prefs_get_active_tts,
     get_kokoro_voice as _prefs_get_kokoro_voice,
     get_provider_model as _prefs_get_provider_model,
     load_prefs as _prefs_load,
     save_prefs as _prefs_save,
     set_active_llm as _prefs_set_active_llm,
+    set_active_stt as _prefs_set_active_stt,
     set_active_tts as _prefs_set_active_tts,
     set_kokoro_voice as _prefs_set_kokoro_voice,
     set_provider_model as _prefs_set_provider_model,
@@ -21,6 +23,10 @@ from preferences import (
 # online default; kokoro is the offline local alternative; openai / elevenlabs
 # are key-gated premium options.
 _TTS_PROVIDERS = ("edge_tts", "kokoro", "openai", "elevenlabs")
+
+# The STT engines the tray + stt_provider() know about. parakeet is the offline
+# local default (when ready); faster_whisper is the always-available fallback.
+_STT_PROVIDERS = ("parakeet", "deepgram", "openai", "whisper_cpp", "faster_whisper")
 
 # Load env files in priority order. .env.local overrides .env (Next.js convention,
 # which is how many users — including this one — keep their real keys).
@@ -154,6 +160,10 @@ def _hydrate_from_prefs() -> None:
     kvoice = _prefs_get_kokoro_voice(prefs)
     if kvoice:
         os.environ["CLICKY_KOKORO_VOICE"] = kvoice
+    # STT engine — read by stt_provider() at the moment of decision.
+    stt = _prefs_get_active_stt(prefs)
+    if stt:
+        os.environ["CLICKY_STT"] = stt.lower()
 
 
 _hydrate_from_prefs()
@@ -279,10 +289,19 @@ class Config:
         _prefs_save(prefs)
 
     def stt_provider(self) -> str:
-        # Allow explicit override via env (so users can force whisper_cpp etc.)
+        # Explicit choice (tray / env) wins. An explicit parakeet is honored even
+        # if the model isn't downloaded yet — the provider/manager handle the
+        # one-time download + toast, so we never silently substitute against a
+        # deliberate pick.
         forced = os.getenv("CLICKY_STT", "").strip().lower()
-        if forced in ("deepgram", "openai", "whisper_cpp", "faster_whisper"):
+        if forced in _STT_PROVIDERS:
             return forced
+        # Parakeet is the default when it's actually ready (package + model on
+        # disk) — it beats cloud too (offline, free, nothing leaves the machine).
+        # Before the user opts in (which triggers the download), it isn't ready,
+        # so we fall through to the existing chain and the app works out of the box.
+        if self._parakeet_ready():
+            return "parakeet"
         if self.deepgram_api_key:
             return "deepgram"
         if self.openai_api_key:
@@ -294,6 +313,57 @@ class Config:
             return "whisper_cpp"
         except ImportError:
             return "faster_whisper"
+
+    @staticmethod
+    def _parakeet_ready() -> bool:
+        """True only when the sherpa-onnx package AND the model files are present.
+        Cheap — never imports onnxruntime/sherpa (find_spec + file checks)."""
+        try:
+            from audio.stt.parakeet_stt import is_available, models_present
+            return is_available() and models_present()
+        except Exception:
+            return False
+
+    def set_active_stt(self, name: str) -> None:
+        """Runtime switch of the dictation engine. Next utterance uses it.
+        No restart — the manager drops its cached provider on switch."""
+        n = (name or "").strip().lower()
+        if n not in _STT_PROVIDERS:
+            return
+        os.environ["CLICKY_STT"] = n
+        prefs = _prefs_load()
+        _prefs_set_active_stt(prefs, n)
+        _prefs_save(prefs)
+
+    def stt_status(self) -> dict:
+        """Per-engine readiness for the tray Dictation submenu. Mirrors
+        tts_status(). Cheap — never imports onnxruntime/sherpa.
+
+          parakeet:            'ready' | 'needs_download' | 'needs_install'
+          faster_whisper:      always 'ready' (bundled dependency)
+          whisper_cpp:         'ready' if pywhispercpp installed else 'needs_install'
+          deepgram / openai:   'ready' if key present else 'missing_key'
+        """
+        out = {}
+        try:
+            from audio.stt.parakeet_stt import is_available, models_present
+            if not is_available():
+                out["parakeet"] = "needs_install"
+            elif not models_present():
+                out["parakeet"] = "needs_download"
+            else:
+                out["parakeet"] = "ready"
+        except Exception:
+            out["parakeet"] = "needs_install"
+        out["faster_whisper"] = "ready"
+        try:
+            import pywhispercpp  # noqa: F401
+            out["whisper_cpp"] = "ready"
+        except ImportError:
+            out["whisper_cpp"] = "needs_install"
+        out["deepgram"] = "ready" if self.deepgram_api_key else "missing_key"
+        out["openai"]   = "ready" if self.openai_api_key else "missing_key"
+        return out
 
     def tts_provider(self) -> str:
         # Explicit choice (tray / env) wins over the key-based fallback so the
