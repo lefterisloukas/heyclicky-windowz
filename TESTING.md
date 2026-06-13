@@ -403,6 +403,32 @@ button-sized, framing the region rather than the exact pixels.
 
 ---
 
+## 24b. Parakeet Offline Dictation (STT)
+
+> Requires the extra: `uv sync --extra parakeet` (or `pip install sherpa-onnx`).
+
+1. Tray → **Dictation**
+
+✅ Submenu lists Parakeet / Faster-Whisper / Whisper.cpp / Deepgram / OpenAI with the active one dotted (●)  
+✅ The **Parakeet** row reads `(25 EU languages)`; without the package it adds `(click → install hint)` and clicking it toasts the `pip install sherpa-onnx` command  
+
+2. With the package installed, click **Dictation → Parakeet** (first time only)
+
+✅ Tray toasts *"Downloading Parakeet model (~640 MB, one time)…"* then percentage, then *"Parakeet ready"*  
+✅ Model lands in `%LOCALAPPDATA%\Clicky\parakeet\` (`…-int8\encoder.int8.onnx`, `decoder…`, `joiner…`, `tokens.txt`)  
+
+3. Hold the hotkey and speak a question (English or another European language)
+
+✅ It transcribes via Parakeet — **fully offline** (disconnect your network and it still works)  
+✅ Parakeet is now the default even if a Deepgram/OpenAI key is set  
+
+4. Speak a non-European language (e.g. Hindi)
+
+✅ Expected to mis-transcribe — switch **Dictation → Faster-Whisper** and retry; it handles it  
+✅ Engine choice survives an app restart (persisted to `preferences.json`)  
+
+---
+
 ## 25. Tray Journal Folder
 
 1. Tray → **Journal → Open journal folder**

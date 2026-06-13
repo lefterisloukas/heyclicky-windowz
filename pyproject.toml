@@ -56,6 +56,12 @@ whisper-cpp = [
 kokoro = [
     "kokoro-onnx>=0.4.9",
 ]
+# Offline ASR — NVIDIA Parakeet-TDT-0.6b-v3 via sherpa-onnx (the default STT
+# engine). `uv sync --extra parakeet`. Self-contained Windows wheels, no torch;
+# the ~640MB int8 model auto-downloads to %LOCALAPPDATA%\Clicky\parakeet.
+parakeet = [
+    "sherpa-onnx>=1.10.0",
+]
 
 [tool.uv]
 python-preference = "managed"

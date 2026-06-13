@@ -114,10 +114,18 @@ its voice is selectable under **Voice → Kokoro voice**.
 ### 🗣️ Multi-Provider STT
 | Provider | Speed | Key needed |
 |---|---|---|
-| **Deepgram** | Fast, accurate | `DEEPGRAM_API_KEY` |
-| **OpenAI Whisper** | Very accurate | `OPENAI_API_KEY` |
+| **Parakeet** | **Default** — SOTA, **fully offline** (NVIDIA Parakeet-TDT-0.6b-v3, 25 EU langs) | None — `uv sync --extra parakeet` |
+| **Deepgram** | Fast, accurate (cloud) | `DEEPGRAM_API_KEY` |
+| **OpenAI Whisper** | Very accurate (cloud) | `OPENAI_API_KEY` |
 | **whisper.cpp** | 3-5× faster local (Handy engine) | None (`pip install pywhispercpp`) |
-| **Faster-Whisper** | Local, free fallback | None |
+| **Faster-Whisper** | Local, free **fallback** (~99 languages) | None |
+
+Pick your dictation engine from the tray: **Dictation → Parakeet / Faster-Whisper / …**.
+**Parakeet** is the default when installed — it runs entirely on your machine (no key,
+no internet) and outranks cloud STT. It covers 25 European languages; for Hindi /
+Chinese / Japanese / Arabic, switch to **Faster-Whisper** in the tray (it's never
+removed). Install Parakeet once with `uv sync --extra parakeet` (or
+`pip install sherpa-onnx`); the ~640 MB model downloads itself on first use.
 
 ### 🧠 Per-App Memory
 - Separate conversation history per active application

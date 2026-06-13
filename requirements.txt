@@ -26,6 +26,13 @@ faster-whisper>=1.0.0
 # Optional — if installed, Clicky auto-picks this over faster-whisper.
 # pywhispercpp>=1.2.0
 
+# STT - offline ASR, the DEFAULT engine when installed: NVIDIA Parakeet-TDT-0.6b-v3
+# via sherpa-onnx (k2-fsa). No key, fully local, 25 European languages.
+# Self-contained Windows wheels (no torch). ~640MB int8 model auto-downloads to
+# %LOCALAPPDATA%\Clicky\parakeet on first use. Enables "Dictation → Parakeet" in the tray.
+# Faster-Whisper stays as the multilingual fallback.
+# sherpa-onnx>=1.10.0
+
 # TTS - free
 edge-tts>=6.1.10
 
