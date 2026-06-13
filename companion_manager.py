@@ -487,6 +487,9 @@ class CompanionManager(QObject):
             if provider == "parakeet":
                 from audio.stt.parakeet_stt import ParakeetSTT
                 self._stt = ParakeetSTT()
+            elif provider == "groq":
+                from audio.stt.groq_stt import GroqSTT
+                self._stt = GroqSTT()
             elif provider == "deepgram":
                 from audio.stt.deepgram_stt import DeepgramSTT
                 self._stt = DeepgramSTT()

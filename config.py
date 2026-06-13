@@ -25,8 +25,17 @@ from preferences import (
 _TTS_PROVIDERS = ("edge_tts", "kokoro", "openai", "elevenlabs")
 
 # The STT engines the tray + stt_provider() know about. parakeet is the offline
-# local default (when ready); faster_whisper is the always-available fallback.
-_STT_PROVIDERS = ("parakeet", "deepgram", "openai", "whisper_cpp", "faster_whisper")
+# local default (when ready); groq is the fast cloud Whisper lane; faster_whisper
+# is the always-available fallback.
+_STT_PROVIDERS = ("parakeet", "groq", "deepgram", "openai", "whisper_cpp", "faster_whisper")
+
+# Per-STT-provider env-var name for the API key. Used by
+# `set_stt_provider_api_key` / `get_stt_provider_api_key` so the STT
+# setup dialog can round-trip a real key through `.env.local` and the
+# running process without each call site knowing the env name.
+_STT_KEY_ENV: dict[str, str] = {
+    "groq": "GROQ_API_KEY",
+}
 
 # Load env files in priority order. .env.local overrides .env (Next.js convention,
 # which is how many users — including this one — keep their real keys).
@@ -193,6 +202,13 @@ class Config:
 
     # STT
     deepgram_api_key: Optional[str] = field(default_factory=lambda: os.getenv("DEEPGRAM_API_KEY") or None)
+    # Groq STT — fast cloud Whisper lane. Key goes in GROQ_API_KEY. The model
+    # id is env-overridable (CLICKY_GROQ_STT_MODEL) but defaults to v3-turbo
+    # per the integration choice — see audio/stt/groq_stt.py for the rationale.
+    groq_api_key: Optional[str] = field(default_factory=lambda: os.getenv("GROQ_API_KEY") or None)
+    groq_stt_model: str = field(
+        default_factory=lambda: os.getenv("CLICKY_GROQ_STT_MODEL", "") or "whisper-large-v3-turbo"
+    )
     whisper_model: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL", "base"))
 
     # TTS
@@ -302,6 +318,12 @@ class Config:
         # so we fall through to the existing chain and the app works out of the box.
         if self._parakeet_ready():
             return "parakeet"
+        # Groq is the fastest cloud Whisper lane (~216× real-time on v3-turbo)
+        # so it beats Deepgram/OpenAI Whisper on latency. Slot it ahead of the
+        # other cloud keys so a saved GROQ_API_KEY flips dictation onto Groq
+        # automatically — the user can always override from the tray.
+        if self.groq_api_key:
+            return "groq"
         if self.deepgram_api_key:
             return "deepgram"
         if self.openai_api_key:
@@ -363,6 +385,7 @@ class Config:
             out["whisper_cpp"] = "needs_install"
         out["deepgram"] = "ready" if self.deepgram_api_key else "missing_key"
         out["openai"]   = "ready" if self.openai_api_key else "missing_key"
+        out["groq"]     = "ready" if self.groq_api_key else "missing_key"
         return out
 
     def tts_provider(self) -> str:
@@ -438,6 +461,7 @@ class Config:
             "ollama_text_model":   self.get_ollama_model("text"),
             "opencode_model": self.get_opencode_model(),
             "opencode_base_url": self.opencode_base_url,
+            "groq_stt_model": self.groq_stt_model,
         }
 
     # ── OpenCode runtime model selection ─────────────────────────────────
@@ -581,6 +605,50 @@ class Config:
         # OpenAI: the SDK reads OPENAI_BASE_URL from env on construction,
         # and the next `_get_llm()` in the manager will rebuild the client,
         # so no dataclass mirror is needed.
+        return True
+
+    # ── Per-STT-provider API-key editing (used by the STT setup dialog) ───
+    # Mirror of the LLM `set_provider_api_key` / `get_provider_config` pair,
+    # scoped to STT cloud providers. v1 has only `groq`; the table-driven
+    # shape makes adding Deepgram / OpenAI Whisper a one-line change later.
+
+    def get_stt_provider_api_key(self, provider: str) -> str:
+        """The current key for an STT cloud provider (empty string if unset).
+        Used by the STT setup dialog's 'Test Key' button — reconfigure
+        flows leave the field blank, so we need the saved value to retest
+        without re-pasting."""
+        prov = (provider or "").strip().lower()
+        if prov == "groq":
+            return self.groq_api_key or ""
+        return ""
+
+    def get_stt_provider_config(self, provider: str) -> dict:
+        """Snapshot of an STT cloud provider's current config — for pre-filling
+        the setup dialog. `api_key_present` is bool (never the actual key);
+        `api_key` is the actual key, used by the dialog's Test button."""
+        prov = (provider or "").strip().lower()
+        return {
+            "api_key_present": bool(self.get_stt_provider_api_key(prov)),
+            "api_key":         self.get_stt_provider_api_key(prov),
+        }
+
+    def set_stt_provider_api_key(self, provider: str, key: str) -> bool:
+        """Save an STT cloud provider's key to `.env.local` and re-hydrate the
+        dataclass field. Returns False if the provider has no env-key mapping.
+
+        An empty `key` clears the saved key (treated as 'remove my key') —
+        matches the LLM `set_provider_api_key` semantics.
+        """
+        prov = (provider or "").strip().lower()
+        env_key = _STT_KEY_ENV.get(prov)
+        if not env_key:
+            return False
+        # Re-read in case the dialog stack overlaps with another writer.
+        load_dotenv(_env_local_path(), override=True)
+        new_value = (key or "").strip()
+        _set_env_local(env_key, new_value)
+        if prov == "groq":
+            self.groq_api_key = new_value or None
         return True
 
 

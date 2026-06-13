@@ -44,8 +44,9 @@ The Clicky icon appears in your system tray.
 | Priority | LLM | STT | TTS |
 |----------|-----|-----|-----|
 | 1st | Claude (ANTHROPIC_API_KEY) | Parakeet (offline, `uv sync --extra parakeet`) | ElevenLabs (ELEVENLABS_API_KEY) |
-| 2nd | OpenAI (OPENAI_API_KEY) | Deepgram (DEEPGRAM_API_KEY) | OpenAI TTS (OPENAI_API_KEY) |
-| 3rd | OpenCode (OPENCODE_API_KEY) | OpenAI Whisper (OPENAI_API_KEY) | Kokoro (offline, `uv sync --extra kokoro`) |
+| 2nd | OpenAI (OPENAI_API_KEY) | Groq Whisper v3-Turbo (GROQ_API_KEY) | OpenAI TTS (OPENAI_API_KEY) |
+| 3rd | OpenCode (OPENCODE_API_KEY) | Deepgram (DEEPGRAM_API_KEY) | Kokoro (offline, `uv sync --extra kokoro`) |
+| 4th | Gemini (GOOGLE_API_KEY) | OpenAI Whisper (OPENAI_API_KEY) | — |
 | Free | Ollama (local) | faster-whisper (local) | edge-tts (free, no key) |
 
 ## Phases Remaining

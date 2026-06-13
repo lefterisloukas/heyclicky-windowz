@@ -18,6 +18,7 @@ _TTS_LABELS = {
 # local default; Faster-Whisper is the always-available multilingual fallback.
 _STT_LABELS = {
     "parakeet":       "Parakeet (offline, default)",
+    "groq":           "Groq Whisper v3-Turbo",
     "faster_whisper": "Faster-Whisper (offline, ~99 langs)",
     "whisper_cpp":    "Whisper.cpp (offline)",
     "deepgram":       "Deepgram",
@@ -54,7 +55,8 @@ class TrayManager(QObject):
     on_configure_provider = pyqtSignal(str)     # "openai" | "gemini" | ... → open the setup dialog
     on_switch_tts         = pyqtSignal(str)     # "edge_tts" | "kokoro" | "openai" | "elevenlabs"
     on_set_kokoro_voice   = pyqtSignal(str)     # kokoro voice id, e.g. "af_heart"
-    on_switch_stt         = pyqtSignal(str)     # "parakeet" | "faster_whisper" | "whisper_cpp" | "deepgram" | "openai"
+    on_switch_stt         = pyqtSignal(str)     # "parakeet" | "faster_whisper" | "whisper_cpp" | "deepgram" | "openai" | "groq"
+    on_configure_stt      = pyqtSignal(str)     # "groq" → open the STT setup dialog (missing-key click)
     on_copilot_login      = pyqtSignal()
     on_copilot_refresh    = pyqtSignal()
     on_ollama_set_model   = pyqtSignal(str, str)   # (kind, name): kind = "vision" | "text"
@@ -403,7 +405,7 @@ class TrayManager(QObject):
         refresh_act.triggered.connect(self.on_ollama_refresh)
 
     def _build_stt_submenu(self, parent_menu: QMenu, providers: dict):
-        """Dictation submenu: pick the STT engine (Parakeet / Faster-Whisper /
+        """Dictation submenu: pick the STT engine (Parakeet / Groq / Faster-Whisper /
         Whisper.cpp / Deepgram / OpenAI). Mirrors the Voice submenu's
         status-aware-row pattern."""
         active = providers.get("stt", "faster_whisper")
@@ -413,12 +415,21 @@ class TrayManager(QObject):
             f"Dictation: {_STT_LABELS.get(active, active)}"
         )
 
-        for name in ("parakeet", "faster_whisper", "whisper_cpp", "deepgram", "openai"):
+        for name in ("parakeet", "groq", "faster_whisper", "whisper_cpp", "deepgram", "openai"):
             st = status.get(name, "ready")
             act = stt_menu.addAction(self._stt_label(name, st, active))
-            if name in ("deepgram", "openai") and st == "missing_key":
-                # No inline key flow for STT-only providers — show the row so the
-                # user knows it exists, but disable until the key is set.
+            if name == "groq" and st == "missing_key":
+                # Inline key flow for Groq — the click opens the setup dialog
+                # (Test Key + Save & Switch). This is the affordance the LLM
+                # submenu already gives missing-key cloud providers; we
+                # extend it to STT only for Groq in v1.
+                act.triggered.connect(
+                    lambda _=False, n=name: self.on_configure_stt.emit(n)
+                )
+            elif name in ("deepgram", "openai") and st == "missing_key":
+                # No inline key flow for these STT-only providers — show the
+                # row so the user knows it exists, but disable until the key
+                # is set. (A future PR can wire them into the same dialog.)
                 act.setEnabled(False)
             else:
                 # Parakeet + the Whisper engines are always clickable. Clicking a
@@ -442,6 +453,10 @@ class TrayManager(QObject):
             return f"{dot}{base}{tail}"
         if name == "whisper_cpp" and status == "needs_install":
             return f"  {base}  (pip install pywhispercpp)"
+        if name == "groq":
+            if status == "missing_key":
+                return f"{dot}{base}  (click to add key)"
+            return f"{dot}{base}  (cloud — fast)" if name != active else f"{dot}{base}"
         if status == "missing_key":
             env = "DEEPGRAM_API_KEY" if name == "deepgram" else "OPENAI_API_KEY"
             return f"  {base}  (set {env})"

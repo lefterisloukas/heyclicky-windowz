@@ -323,6 +323,30 @@ def main():
         )
     tray.on_switch_stt.connect(_switch_stt)
 
+    # Open the per-STT-provider setup dialog (Tray → click missing-key Groq
+    # row). On accept, writes the new key to `.env.local` via the cfg setter
+    # and switches the active STT to that provider. The dialog never touches
+    # the file system itself — the cfg layer is the single source of truth,
+    # mirroring the LLM `on_configure_provider` flow above.
+    def _open_stt_setup(name: str):
+        from ui.stt_setup_dialog import STTSetupDialog
+        dlg = STTSetupDialog(name, parent=panel)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        data = dlg.result_data() or {}
+        if data.get("api_key"):
+            cfg.set_stt_provider_api_key(name, data["api_key"])
+        # Activate the provider. `set_active_stt` drops the cached STT so the
+        # next utterance rebuilds it.
+        manager.set_active_stt(name)
+        tray.rebuild_menu()
+        tray.show_notification(
+            f"{name.title()} STT ready",
+            "Key saved. Switched." if data.get("api_key") is not None
+            else "Updated."
+        )
+    tray.on_configure_stt.connect(_open_stt_setup)
+
     # Background Parakeet install/download progress → tray toast
     manager.sig_stt_status.connect(
         lambda msg: tray.show_notification("Clicky Dictation", msg)

@@ -115,6 +115,7 @@ its voice is selectable under **Voice → Kokoro voice**.
 | Provider | Speed | Key needed |
 |---|---|---|
 | **Parakeet** | **Default** — SOTA, **fully offline** (NVIDIA Parakeet-TDT-0.6b-v3, 25 EU langs) | None — `uv sync --extra parakeet` |
+| **Groq Whisper v3-Turbo** | Fastest cloud (~216× real-time) | `GROQ_API_KEY` |
 | **Deepgram** | Fast, accurate (cloud) | `DEEPGRAM_API_KEY` |
 | **OpenAI Whisper** | Very accurate (cloud) | `OPENAI_API_KEY` |
 | **whisper.cpp** | 3-5× faster local (Handy engine) | None (`pip install pywhispercpp`) |
@@ -530,6 +531,7 @@ clicky-windows/
 | `OPENCODE_BASE_URL` | `https://opencode.ai/zen/go/v1` | Go flat-rate tier (default). Only set to `https://opencode.ai/zen/v1` if you're on the pay-per-token Zen plan. |
 | `OPENCODE_MODEL` | `kimi-k2.6` | Default model. Panel dropdown lists all live models fetched from the gateway (e.g. `minimax-m3`, `qwen-vl-max`, `deepseek-chat`). |
 | `DEEPGRAM_API_KEY` | — | Deepgram STT |
+| `GROQ_API_KEY` | — | Groq Whisper v3-Turbo STT (fastest cloud) |
 | `ELEVENLABS_API_KEY` | — | ElevenLabs TTS |
 | `ELEVENLABS_VOICE_ID` | — | Your ElevenLabs voice clone ID |
 | `TAVILY_API_KEY` | — | Tavily search (upgrades DuckDuckGo) |
@@ -538,7 +540,7 @@ clicky-windows/
 | `OLLAMA_VISION_MODEL` | *(empty)* | Ollama model for screen-aware tasks (pointing, describe screen) |
 | `OLLAMA_TEXT_MODEL` | *(empty)* | Ollama model for Code Mode + journal Q&A |
 | `CLICKY_HOTKEY` | `ctrl+alt+space` | Global push-to-talk combo |
-| `CLICKY_STT` | *(auto)* | Force STT: `parakeet`/`deepgram`/`openai`/`whisper_cpp`/`faster_whisper` |
+| `CLICKY_STT` | *(auto)* | Force STT: `parakeet`/`groq`/`deepgram`/`openai`/`whisper_cpp`/`faster_whisper` |
 | `CLICKY_ACTIVE_LLM` | *(auto)* | Force LLM: `claude`/`openai`/`copilot`/`gemini`/`opencode`/`ollama` |
 | `WHISPER_MODEL` | `base` | Faster-Whisper model (`tiny`/`base`/`small`/`medium`) |
 | `WHISPERCPP_MODEL` | `base.en` | whisper.cpp model size |
