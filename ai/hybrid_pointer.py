@@ -7,7 +7,8 @@ natural images don't have pixel-precise spatial reasoning, so they'd often
 pick a neighboring cell or off-by-one row, sending Clicky's blue cursor to
 the wrong button.
 
-This module uses a three-tier resolver, each tier much more accurate than the next:
+This module resolves the two exact tiers; the caller (companion_manager)
+falls through to its async vision-LLM locators when both miss:
 
   Tier 1  Windows UI Automation (UIA)     ~5 ms     pixel-perfect
           Walks the OS accessibility tree, finds elements by name/role.
@@ -18,15 +19,17 @@ This module uses a three-tier resolver, each tier much more accurate than the ne
           For canvas apps where UIA gives no tree: Figma, Photoshop, games,
           older Java/Swing UIs. Runs entirely on CPU, no API calls.
 
-  Tier 3  Vision LLM grid fallback        ~1-3 s    best effort
-          Only used when UIA + OCR both whiff. Delegates to the existing
-          element_locator.py — kept as a safety net.
+  (vision fallback — Claude Computer Use / universal numbered grid — lives in
+  companion_manager and only runs when find_target() returns None.)
 
 Public API:
     find_target(query: str) -> Optional[Target]
 
 The caller (companion_manager) treats Target as opaque — it has .center_xy
-in LOGICAL screen pixels, ready to feed directly into the overlay pointer.
+in PHYSICAL virtual-desktop pixels (the space Win32/UIA/mss report — the
+overlay's coordinate contract), ready to feed directly into the overlay
+pointer. UIA's BoundingRectangle is already physical in this per-monitor-
+DPI-aware process; OCR results get their monitor's physical origin applied.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ log = logging.getLogger("clicky.pointer")
 
 @dataclass
 class Target:
-    """A pointing target with exact pixel coordinates in LOGICAL screen space."""
+    """A pointing target with exact PHYSICAL virtual-desktop pixel coords."""
     x: int                # center X
     y: int                # center Y
     bbox: Tuple[int, int, int, int]   # (left, top, right, bottom)
@@ -70,11 +73,42 @@ def _normalize(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
+# Speech prefixes ("where is the…") and trailing filler stripped off the raw
+# transcript before matching. The locate classifier already decided this IS a
+# pointing query — here we only have to isolate WHAT to point at.
+_PREFIX_RE = re.compile(
+    r"^(?:hey\s+clicky[,\s]+)?"
+    r"(?:can\s+you\s+|could\s+you\s+|please\s+)?"
+    r"(?:show\s+me\s+|tell\s+me\s+)?"
+    r"(?:where(?:\s+is|\s+are|'s)?\s+|find\s+|locate\s+|point\s+(?:at|to)\s+|"
+    r"highlight\s+|click\s+(?:on\s+)?|how\s+do\s+i\s+(?:find|open|click(?:\s+on)?)\s+)?"
+    r"(?:the\s+|a\s+|an\s+|my\s+)?",
+    re.IGNORECASE,
+)
+_SUFFIX_RE = re.compile(
+    r"\s*(?:is|located|at|on\s+(?:the\s+|my\s+)?screen|here|please)?\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_target(query: str) -> str:
+    """'where is the settings button?' → 'settings button'.
+
+    The UIA/OCR tiers fuzzy-match against element names, so the speech
+    scaffolding ('where is the…') must not reach the scorer — every extra
+    word dilutes the overlap score below the match threshold.
+    """
+    t = (query or "").strip()
+    stripped = _SUFFIX_RE.sub("", _PREFIX_RE.sub("", t, count=1))
+    return stripped.strip() or t
+
+
 def _score_match(query: str, element_name: str, element_type: str) -> float:
-    """Fuzzy match score 0..1. Boosts:
-      - exact substring match in the element name
-      - interactive control types
-      - whole-word match
+    """Fuzzy match score 0..1.
+
+    Word overlap is weighted toward covering the ELEMENT NAME, not the query:
+    a query 'settings button' must match an element named 'Settings' even
+    though half the query words ('button') are descriptive filler.
     """
     q = _normalize(query)
     name = _normalize(element_name)
@@ -86,12 +120,13 @@ def _score_match(query: str, element_name: str, element_type: str) -> float:
     elif q in name:
         score = 0.85
     else:
-        # Word overlap
         q_words = set(q.split())
         n_words = set(name.split())
-        if q_words and n_words:
-            overlap = len(q_words & n_words) / max(len(q_words), 1)
-            score = overlap * 0.7
+        overlap = len(q_words & n_words)
+        if overlap:
+            cover_name = overlap / len(n_words)
+            cover_query = overlap / len(q_words)
+            score = 0.7 * cover_name + 0.3 * cover_query
     if element_type in _INTERACTIVE_TYPES:
         score = min(1.0, score + 0.1)
     return score
@@ -196,18 +231,34 @@ def _get_ocr():
 
 
 def _find_via_ocr(query: str, screenshot_path: Optional[str] = None,
-                  pil_image=None, min_score: float = 0.5) -> Optional[Target]:
-    """Run OCR on the primary screen, fuzzy-match the query against detected text."""
+                  pil_image=None, min_score: float = 0.5,
+                  monitor_index: int = 1) -> Optional[Target]:
+    """Run OCR on one monitor, fuzzy-match the query against detected text.
+
+    `monitor_index` is the mss monitor number (1-based) to grab — pass the
+    ScreenShot.index of the monitor showing the active window, otherwise OCR
+    reads whichever monitor mss lists first and matches text on the wrong
+    screen entirely.
+    """
     ocr = _get_ocr()
     if ocr is None:
         return None
 
+    # Physical origin of the captured monitor — OCR detections are
+    # image-local, so this offset turns them into virtual-desktop coords.
+    # (Callers passing their own image are assumed to pass a primary-origin
+    # capture; mss reports the true origin when we grab ourselves.)
+    origin_x, origin_y = 0, 0
     try:
         if pil_image is None and screenshot_path is None:
-            # Capture primary screen at full resolution
+            # Capture the requested monitor at full resolution
             import mss
             with mss.mss() as sct:
-                mon = sct.monitors[1]
+                if not (1 <= monitor_index < len(sct.monitors)):
+                    monitor_index = 1
+                mon = sct.monitors[monitor_index]
+                origin_x = int(mon.get("left", 0))
+                origin_y = int(mon.get("top", 0))
                 raw = sct.grab(mon)
                 from PIL import Image
                 pil_image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -248,12 +299,13 @@ def _find_via_ocr(query: str, screenshot_path: Optional[str] = None,
             return None
 
         score, hit = best
-        l, t, r, b = hit["bbox"]
+        l, t, r, b = (hit["bbox"][0] + origin_x, hit["bbox"][1] + origin_y,
+                      hit["bbox"][2] + origin_x, hit["bbox"][3] + origin_y)
         cx, cy = (l + r) // 2, (t + b) // 2
         log.info("OCR hit: %r -> %r @ (%d,%d) score=%.2f",
                  query, hit["text"], cx, cy, score)
         return Target(
-            x=cx, y=cy, bbox=hit["bbox"],
+            x=cx, y=cy, bbox=(l, t, r, b),
             label=hit["text"], source="ocr",
             confidence=score * hit["conf"],
         )
@@ -263,35 +315,13 @@ def _find_via_ocr(query: str, screenshot_path: Optional[str] = None,
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  TIER 3 — Vision LLM grid fallback (delegated to existing element_locator)
-# ──────────────────────────────────────────────────────────────────────────────
-
-def _find_via_vision(query: str, screenshot, llm_provider) -> Optional[Target]:
-    """Last-resort: use the grid-locator path (element_locator.py)."""
-    try:
-        from ai.element_locator import locate_element  # v1 module
-    except ImportError:
-        log.warning("element_locator not available — Tier 3 (vision) disabled")
-        return None
-
-    try:
-        coord = locate_element(query, screenshot, llm_provider)
-        if not coord:
-            return None
-        x, y = coord
-        return Target(
-            x=x, y=y, bbox=(x - 20, y - 20, x + 20, y + 20),
-            label=query, source="vision",
-            confidence=0.5,   # vision is least trustworthy
-        )
-    except Exception as e:
-        log.warning("Vision tier failed: %s", e)
-        return None
-
-
-# ──────────────────────────────────────────────────────────────────────────────
 #  PUBLIC API
 # ──────────────────────────────────────────────────────────────────────────────
+#
+# NOTE: there is deliberately no vision tier in this module. The async vision
+# fallback (Claude Computer Use / universal grid locator) lives in
+# companion_manager, which runs it only when find_target() returns None — the
+# old in-module tier imported a function that never existed and was dead code.
 
 def find_target(
     query: str,
@@ -318,30 +348,36 @@ def find_target(
         skip_*:       Force-skip a tier (for testing or perf-sensitive paths).
 
     Returns:
-        Target with .center_xy in logical screen pixels, or None.
+        Target with .center_xy in physical virtual-desktop pixels, or None.
     """
     if not query or not query.strip():
         return None
 
+    # Strip the speech scaffolding ("where is the…?") so the fuzzy scorer
+    # compares the actual target phrase against element names.
+    target_phrase = _extract_target(query)
+    if target_phrase != query:
+        log.debug("Pointer query %r -> target %r", query, target_phrase)
+
     # Tier 1: UIA — fast, free, often perfect
     if not skip_uia:
-        t = _find_via_uia(query)
+        t = _find_via_uia(target_phrase)
         if t is not None and t.confidence >= 0.5:
             return t
 
-    # Tier 2: OCR — text-based fallback for canvas apps
+    # Tier 2: OCR — text-based fallback for canvas apps. Grab the monitor the
+    # caller's screenshot came from (= the active window's monitor), not
+    # whichever monitor mss lists first.
     if not skip_ocr:
-        t = _find_via_ocr(query, pil_image=pil_image)
+        mon_idx = getattr(screenshot, "index", 1) if screenshot is not None else 1
+        t = _find_via_ocr(target_phrase, pil_image=pil_image, monitor_index=mon_idx)
         if t is not None and t.confidence >= 0.5:
             return t
 
-    # Tier 3: vision LLM grid — last resort
-    if not skip_vision and screenshot is not None and llm_provider is not None:
-        t = _find_via_vision(query, screenshot, llm_provider)
-        if t is not None:
-            return t
-
-    log.info("All pointer tiers failed for query: %r", query)
+    # No vision tier here — companion_manager runs the async vision fallback
+    # (Computer Use / universal grid) when this returns None. `skip_vision`
+    # and `llm_provider` are accepted for call-site compatibility.
+    log.info("UIA + OCR pointer tiers missed for query: %r", query)
     return None
 
 

@@ -59,7 +59,7 @@ MAX_INFERENCE_WIDTH = 1280
 
 @dataclass
 class Detected:
-    x: int             # logical Qt screen px (already DPI/origin-adjusted)
+    x: int             # PHYSICAL virtual-desktop px (monitor origin applied)
     y: int
     screen_index: int
 
@@ -141,6 +141,18 @@ def _img_to_jpeg_b64(img: Image.Image, quality: int = 85) -> str:
 # ─── LLM call ─────────────────────────────────────────────────────────────────
 
 _PARSE_RE = re.compile(r"\b(\d{1,3})\b")
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_thinking(text: str) -> str:
+    """Drop <think>…</think> reasoning blocks (minimax, deepseek-r1, qwen…).
+
+    The reasoning text quotes candidate numbers while deliberating, so the
+    integer-scan fallback must never see it — it would return a number the
+    model merely *considered*, not the answer. An unterminated <think> (reply
+    truncated mid-thought) is stripped to the end.
+    """
+    return _THINK_RE.sub("", text)
 
 
 def _parse_cell_number(text: str, max_n: int) -> Optional[int]:
@@ -149,6 +161,7 @@ def _parse_cell_number(text: str, max_n: int) -> Optional[int]:
     Strategy: prefer JSON-shaped answers, otherwise take the first integer
     in range that appears in the reply. Tolerates the model rambling.
     """
+    text = _strip_thinking(text)
     # Try JSON first
     m = re.search(r"\{[^{}]*\}", text, flags=re.DOTALL)
     if m:
@@ -207,8 +220,15 @@ async def _ask_grid_pick(
             model=model,
         ):
             chunks.append(chunk)
-            if len("".join(chunks)) > 400:
-                break   # Keep the call short; we only need a small reply
+            reply_so_far = "".join(chunks)
+            # Stop once a JSON answer exists OUTSIDE any <think> block. The
+            # old hard 400-char cut killed thinking models (minimax-m3,
+            # deepseek-r1…) that emit hundreds of reasoning chars before the
+            # JSON ever appears.
+            if "}" in _strip_thinking(reply_so_far):
+                break
+            if len(reply_so_far) > 4000:
+                break   # runaway reply — give the parser what we have
     except Exception:
         return None
 
@@ -234,12 +254,14 @@ async def detect_element_universal(
     physical_height: int | None = None,
     physical_left: int = 0,
     physical_top: int = 0,
-    dpi_scale: float = 1.0,
 ) -> Optional[Detected]:
     """Locate the UI element matching `user_question` using ANY vision LLM.
 
-    Returns coordinates in **logical screen space** (same as QCursor.pos()),
-    or None if the model couldn't pick a cell or the question is conceptual.
+    Returns coordinates in **physical virtual-desktop pixels** (the overlay's
+    coordinate contract — what Win32/UIA/mss report), or None if the model
+    couldn't pick a cell or the question is conceptual. No DPI division
+    happens here: per-monitor scales differ, so the only safe global space
+    is physical; the overlay converts per screen at paint time.
     """
     # Decode + downscale to inference size
     raw_bytes = base64.b64decode(screenshot_jpeg_b64)
@@ -316,7 +338,7 @@ async def detect_element_universal(
         infer_x = crop_left + (s2_col + 0.5) * s2_cell_w
         infer_y = crop_top  + (s2_row + 0.5) * s2_cell_h
 
-    # ── Coord transform: infer-img → physical px → logical Qt px ───────
+    # ── Coord transform: infer-img → physical virtual-desktop px ───────
     # infer_img → original JPEG (× 1/scale_w), then JPEG → physical px
     # (already accounted for in physical_width/original_width).
     jpeg_x = infer_x / scale_w
@@ -328,8 +350,5 @@ async def detect_element_universal(
     vx = px + physical_left
     vy = py + physical_top
 
-    s = dpi_scale if dpi_scale > 0 else 1.0
-    lx = int(round(vx / s))
-    ly = int(round(vy / s))
-
-    return Detected(x=lx, y=ly, screen_index=screen_index)
+    return Detected(x=int(round(vx)), y=int(round(vy)),
+                    screen_index=screen_index)

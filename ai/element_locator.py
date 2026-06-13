@@ -33,7 +33,7 @@ _BETA_HEADER = "computer-use-2025-11-24"
 
 @dataclass
 class Detected:
-    x: int             # in original screenshot pixel space
+    x: int             # PHYSICAL virtual-desktop px (monitor origin applied)
     y: int
     screen_index: int
 
@@ -70,17 +70,19 @@ async def detect_element(
     physical_height: int | None = None,
     physical_left: int = 0,
     physical_top: int = 0,
-    dpi_scale: float = 1.0,
 ) -> Optional[Detected]:
-    """Detect a UI element and return its position in **logical screen
-    coordinates** (the same coordinate space Qt's QCursor.pos() uses), with
-    the monitor's origin offset already applied.
+    """Detect a UI element and return its position in **physical virtual-
+    desktop pixels** (the space Win32/UIA/mss report — the overlay's
+    coordinate contract), with the monitor's origin offset already applied.
 
     The model sees a 1024/1280/1366-wide version of the screenshot; we scale
     its returned coordinate back through:
 
-        Computer-Use space  →  downscaled JPEG space  →  physical monitor px
-                            →  + monitor origin  →  logical screen px
+        Computer-Use space  →  physical monitor px  →  + monitor origin
+
+    No DPI division happens here: per-monitor scales differ, so the only
+    safe global space is physical. The overlay converts to each screen's
+    logical space at paint time.
     """
     api_key = cfg.anthropic_api_key
     if not api_key:
@@ -170,10 +172,7 @@ async def detect_element(
         vx = px + physical_left
         vy = py + physical_top
 
-        # Stage 3: physical → logical (Qt cursor space)
-        scale = dpi_scale if dpi_scale > 0 else 1.0
-        lx = int(round(vx / scale))
-        ly = int(round(vy / scale))
-        return Detected(x=lx, y=ly, screen_index=screen_index)
+        return Detected(x=int(round(vx)), y=int(round(vy)),
+                        screen_index=screen_index)
 
     return None
