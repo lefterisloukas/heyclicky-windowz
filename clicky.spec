@@ -39,11 +39,14 @@ hidden = [
     "audio.stt.deepgram_stt",
     "audio.stt.openai_stt",
     "audio.stt.faster_whisper_stt",
+    "audio.stt.parakeet_stt",
+    "audio.stt.whisper_cpp_stt",
 
     # Lazy TTS providers
     "audio.tts.edge_tts_provider",
     "audio.tts.openai_tts_provider",
     "audio.tts.elevenlabs_provider",
+    "audio.tts.kokoro_tts_provider",
 
     # Indirect deps
     "tiktoken_ext",
@@ -66,6 +69,9 @@ for pkg in (
     "httpx",
     "httpcore",
     "certifi",
+    "sherpa_onnx",
+    "pywhispercpp",
+    "kokoro_onnx",
 ):
     try:
         d, b, h = collect_all(pkg)

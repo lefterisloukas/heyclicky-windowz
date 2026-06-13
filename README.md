@@ -538,7 +538,7 @@ clicky-windows/
 | `OLLAMA_VISION_MODEL` | *(empty)* | Ollama model for screen-aware tasks (pointing, describe screen) |
 | `OLLAMA_TEXT_MODEL` | *(empty)* | Ollama model for Code Mode + journal Q&A |
 | `CLICKY_HOTKEY` | `ctrl+alt+space` | Global push-to-talk combo |
-| `CLICKY_STT` | *(auto)* | Force STT: `deepgram`/`openai`/`whisper_cpp`/`faster_whisper` |
+| `CLICKY_STT` | *(auto)* | Force STT: `parakeet`/`deepgram`/`openai`/`whisper_cpp`/`faster_whisper` |
 | `CLICKY_ACTIVE_LLM` | *(auto)* | Force LLM: `claude`/`openai`/`copilot`/`gemini`/`opencode`/`ollama` |
 | `WHISPER_MODEL` | `base` | Faster-Whisper model (`tiny`/`base`/`small`/`medium`) |
 | `WHISPERCPP_MODEL` | `base.en` | whisper.cpp model size |

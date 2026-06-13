@@ -57,7 +57,21 @@ pynput>=1.7.0
 # Whisper.cpp bindings (faster offline STT alternative)
 pywhispercpp>=1.0.0
 
+# Offline ASR — NVIDIA Parakeet-TDT-0.6b-v3 via sherpa-onnx. The default
+# dictation engine (25 European languages, no key, fully local). The
+# ~640MB int8 model auto-downloads to %LOCALAPPDATA%\Clicky\parakeet on
+# first use. Enables "Dictation → Parakeet" in the tray.
+sherpa-onnx>=1.10.0
+
 # Utilities
 python-dotenv>=1.0.0
 httpx>=0.27.0
 aiohttp>=3.9.0
+
+# Offline neural TTS — no key, no internet, fully local. The local
+# alternative to Edge. Reuses onnxruntime (already pulled by rapidocr)
+# + bundles espeak-ng via espeakng-loader, so nothing extra to install
+# on Windows. The ~330MB model auto-downloads to
+# %LOCALAPPDATA%\Clicky\kokoro on first use. Enables "Voice → Kokoro"
+# in the tray.
+kokoro-onnx>=0.4.9
