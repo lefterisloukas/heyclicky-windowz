@@ -111,3 +111,23 @@ async def play_mp3_async(mp3_bytes: bytes) -> None:
         return  # cancelled while we were decoding
 
     await loop.run_in_executor(None, _blocking_play_chunked, pcm, sr)
+
+
+async def play_pcm_async(pcm: np.ndarray, sr: int) -> None:
+    """Play raw float32 PCM asynchronously — for local neural TTS (e.g. Kokoro)
+    that hands us samples directly instead of an encoded container.
+
+    Same mid-stream cancellation as play_mp3_async: stop_audio() flips the
+    shared event and the chunked PortAudio loop bails within ~50 ms.
+    """
+    if pcm is None or getattr(pcm, "size", 0) == 0:
+        return
+
+    _arm_audio()
+
+    # Kokoro returns float32 mono in [-1, 1] @ 24 kHz; coerce defensively in
+    # case a provider hands us a list / float64 array.
+    pcm = np.asarray(pcm, dtype=np.float32)
+
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, _blocking_play_chunked, pcm, sr)
